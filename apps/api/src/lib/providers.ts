@@ -264,7 +264,7 @@ async function callOpenAICompatible(
     method: "POST",
     headers,
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(TEXT_REQUEST_TIMEOUT_MS),
+    signal: AbortSignal.timeout(route.provider === "ollama" ? 90_000 : TEXT_REQUEST_TIMEOUT_MS),
   });
 
   if (!res.ok) {
@@ -290,43 +290,88 @@ async function callOpenAICompatible(
   };
 }
 
+const GEMINI_FALLBACK_MODELS = [
+  "gemini-3.5-flash-lite",
+  "gemini-3.1-flash-lite",
+  "gemini-3.8-flash",
+];
+
+function isCapacityOrTimeoutError(err: unknown): boolean {
+  const e = err as { status?: number; message?: string; name?: string };
+  if (e?.status === 503 || e?.status === 504 || e?.status === 429) return true;
+  if (e?.name === "TimeoutError" || e?.name === "AbortError") return true;
+  const msg = e?.message ?? "";
+  return /\b(503|504|429|UNAVAILABLE|DEADLINE_EXCEEDED|high demand|timed out|timeout|overloaded)\b/i.test(msg);
+}
+
 async function callGemini(route: ResolvedRoute, opts: GenerateTextOptions): Promise<GenerateTextResult> {
-  const ai = new GoogleGenAI({
-    apiKey: route.apiKey,
-    httpOptions: { timeout: TEXT_REQUEST_TIMEOUT_MS },
-  });
-  const interaction = await withTimeout(
-    ai.interactions.create(
-      {
-        model: route.model,
-        input: opts.prompt,
-        ...(opts.systemInstruction ? { system_instruction: opts.systemInstruction } : {}),
-        // Zero-retention alignment: opt out of server-side interaction storage
-        store: false,
-      },
-      {
-        timeout_ms: TEXT_REQUEST_TIMEOUT_MS,
-        retries: { strategy: "none" },
+  const candidates = [
+    route.model,
+    ...GEMINI_FALLBACK_MODELS.filter((m) => m !== route.model),
+  ];
+
+  let lastErr: unknown;
+  for (let i = 0; i < candidates.length; i++) {
+    const model = candidates[i];
+    const perAttemptTimeoutMs = i === 0 && candidates.length > 1 ? 20_000 : TEXT_REQUEST_TIMEOUT_MS;
+    const ai = new GoogleGenAI({
+      apiKey: route.apiKey,
+      httpOptions: { timeout: perAttemptTimeoutMs },
+    });
+    try {
+      const interaction = await withTimeout(
+        ai.interactions.create(
+          {
+            model,
+            input: opts.prompt,
+            ...(opts.systemInstruction ? { system_instruction: opts.systemInstruction } : {}),
+            // Zero-retention alignment: opt out of server-side interaction storage
+            store: false,
+          },
+          {
+            timeout_ms: perAttemptTimeoutMs,
+            retries: { strategy: "none" },
+          }
+        ),
+        perAttemptTimeoutMs,
+        `Gemini (${model})`
+      );
+
+      const text = extractInteractionText(interaction);
+      const usage = (interaction as { usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number } })
+        .usage;
+      const inputTokens = usage?.input_tokens ?? Math.ceil(opts.prompt.length / 4);
+      const outputTokens = usage?.output_tokens ?? Math.ceil(text.length / 4);
+
+      if (i > 0) {
+        logger.info({ requestedModel: route.model, fallbackModel: model, task: opts.task }, "ai.gemini_fallback_used");
       }
-    ),
-    TEXT_REQUEST_TIMEOUT_MS,
-    `Gemini (${route.model})`
-  );
 
-  const text = extractInteractionText(interaction);
-  const usage = (interaction as { usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number } })
-    .usage;
-  const inputTokens = usage?.input_tokens ?? Math.ceil(opts.prompt.length / 4);
-  const outputTokens = usage?.output_tokens ?? Math.ceil(text.length / 4);
-
-  return {
-    text,
-    provider: route.provider,
-    model: route.model,
-    inputTokens,
-    outputTokens,
-    estimatedCostUsd: estimateCostUsd(route.model, inputTokens, outputTokens),
-  };
+      return {
+        text,
+        provider: route.provider,
+        model,
+        inputTokens,
+        outputTokens,
+        estimatedCostUsd: estimateCostUsd(model, inputTokens, outputTokens),
+      };
+    } catch (err) {
+      lastErr = err;
+      if (!isCapacityOrTimeoutError(err) || i === candidates.length - 1) {
+        if (isCapacityOrTimeoutError(err)) {
+          throw new Error(
+            `Cloud AI (Gemini) is temporarily overloaded or timed out across fallback models (${candidates.join(", ")}). Switch to a local GPU model (Ollama) to keep working.`
+          );
+        }
+        throw err;
+      }
+      logger.warn(
+        { failedModel: model, nextModel: candidates[i + 1], task: opts.task },
+        "ai.gemini_capacity_fallback"
+      );
+    }
+  }
+  throw lastErr;
 }
 
 /**

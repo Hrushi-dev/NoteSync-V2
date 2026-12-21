@@ -123,6 +123,9 @@ function serializeArtifact(
 ) {
   const isPurged = row.status === "purged" || row.purgedAt !== null;
   const blobKeys = isPurged ? [] : safeJsonParse<string[]>(row.blobKeysJson, []);
+  const contentMeta = !isPurged
+    ? safeJsonParse<{ provider?: string; model?: string } | null>(row.contentJson, null)
+    : null;
   const content =
     !isPurged && includeContent ? safeJsonParse<Record<string, unknown> | null>(row.contentJson, null) : null;
 
@@ -135,6 +138,8 @@ function serializeArtifact(
     status: row.status,
     options: safeJsonParse<Record<string, unknown>>(row.optionsJson, {}),
     ...(includeContent ? { content } : {}),
+    provider: contentMeta?.provider ?? null,
+    model: contentMeta?.model ?? null,
     hasBlobs: blobKeys.length > 0,
     availableFormats: isPurged || row.status !== "ready" ? [] : defaultFormatsForType(row.type),
     estimatedSeconds: estimateStudioSeconds(row.type, wordCount),

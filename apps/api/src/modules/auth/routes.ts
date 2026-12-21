@@ -67,8 +67,34 @@ async function upsertUserFromFirebase(decoded: {
   };
 }
 
+export async function ensureLocalUser(): Promise<AuthUser> {
+  const email = "local@notesync.local";
+  let user = await prisma.user.findUnique({ where: { email } });
+  if (!user) {
+    user = await prisma.user.create({
+      data: {
+        email,
+        name: "NoteSync User",
+        settings: {
+          create: {
+            retentionMode: env.DEFAULT_RETENTION_MODE,
+            retentionDays: env.DEFAULT_RETENTION_DAYS,
+          },
+        },
+      },
+    });
+  }
+  return {
+    id: user.id,
+    email: user.email,
+    name: user.name,
+    avatarUrl: user.avatarUrl,
+    firebaseUid: user.firebaseUid,
+  };
+}
+
 export async function getOptionalUser(req: FastifyRequest): Promise<AuthUser | null> {
-  // 1. Check session cookie first (works seamlessly for SSE EventSource & multipart)
+  // 1. Check session cookie first (preserves multi-user tests and explicit sessions)
   const token = req.cookies[SESSION_COOKIE];
   if (token) {
     const session = await prisma.session.findUnique({
@@ -86,7 +112,7 @@ export async function getOptionalUser(req: FastifyRequest): Promise<AuthUser | n
     }
   }
 
-  // 2. Check Authorization: Bearer <Firebase ID Token>
+  // 2. Check Authorization: Bearer <Firebase ID Token> if explicitly sent
   const authHeader = req.headers.authorization;
   if (authHeader?.startsWith("Bearer ") && isFirebaseAdminConfigured()) {
     const idToken = authHeader.slice(7).trim();
@@ -96,7 +122,8 @@ export async function getOptionalUser(req: FastifyRequest): Promise<AuthUser | n
     }
   }
 
-  return null;
+  // 3. No sign-in required: fall back to the local workspace user
+  return ensureLocalUser();
 }
 
 export async function requireUser(req: FastifyRequest, reply: FastifyReply): Promise<AuthUser | null> {

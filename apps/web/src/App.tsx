@@ -1,15 +1,17 @@
 import { useEffect, useState } from "react";
-import { signOut } from "firebase/auth";
 import { api, type NotebookItem, type User } from "./lib/api";
-import { auth } from "./lib/firebase";
 import { AuthView } from "./components/AuthView";
 import { HomeView } from "./components/HomeView";
 import { WorkspaceView } from "./components/WorkspaceView";
 import { SettingsModal } from "./components/SettingsModal";
 
+const ENTERED_KEY = "notesync_entered";
+
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
-  const [booting, setBooting] = useState(true);
+  const [entered, setEntered] = useState(() => sessionStorage.getItem(ENTERED_KEY) === "1");
+  const [entering, setEntering] = useState(false);
+  const [enterError, setEnterError] = useState<string | null>(null);
   const [notebooks, setNotebooks] = useState<NotebookItem[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [settingsTab, setSettingsTab] = useState<"providers" | "local" | "privacy" | "usage" | null>(null);
@@ -19,22 +21,27 @@ export default function App() {
     setNotebooks(res.notebooks);
   };
 
-  useEffect(() => {
-    api<{ user: User }>("/auth/me")
-      .then(async (res) => {
-        setUser(res.user);
-        await loadNotebooks();
-      })
-      .catch(() => {
-        setUser(null);
-      })
-      .finally(() => setBooting(false));
-  }, []);
-
-  const handleAuthed = async (u: User) => {
-    setUser(u);
-    await loadNotebooks();
+  const enterWorkspace = async () => {
+    setEntering(true);
+    setEnterError(null);
+    try {
+      const res = await api<{ user: User }>("/auth/me");
+      setUser(res.user);
+      await loadNotebooks();
+      sessionStorage.setItem(ENTERED_KEY, "1");
+      setEntered(true);
+    } catch (err) {
+      setEnterError((err as Error).message || "Could not connect to the NoteSync API (is port 4000 running?)");
+    } finally {
+      setEntering(false);
+    }
   };
+
+  useEffect(() => {
+    if (entered && !user) {
+      void enterWorkspace();
+    }
+  }, [entered]);
 
   const handleCreateNotebook = async (title = "Untitled notebook") => {
     const res = await api<{ notebook: NotebookItem }>("/notebooks", {
@@ -56,23 +63,18 @@ export default function App() {
     if (activeId === id) setActiveId(null);
   };
 
-  const handleLogout = async () => {
-    if (auth) await signOut(auth).catch(() => {});
+  const handleBackToWelcome = async () => {
     await api("/auth/logout", { method: "POST" }).catch(() => {});
+    sessionStorage.removeItem(ENTERED_KEY);
+    setEntered(false);
     setUser(null);
     setNotebooks([]);
     setActiveId(null);
   };
 
-  if (booting) {
-    return (
-      <div className="min-h-screen bg-[#131316] flex items-center justify-center text-sm text-[#989aa6]">
-        Loading NoteSync V2…
-      </div>
-    );
+  if (!entered || !user) {
+    return <AuthView onEnter={() => void enterWorkspace()} loading={entering} error={enterError} />;
   }
-
-  if (!user) return <AuthView onAuthed={(u) => void handleAuthed(u)} />;
 
   const activeNotebook = notebooks.find((n) => n.id === activeId) ?? null;
 
@@ -105,7 +107,7 @@ export default function App() {
           onOpenNewNotebook={(id) => void handleOpenNewNotebook(id)}
           onDeleteNotebook={(id) => void handleDeleteNotebook(id)}
           onOpenSettings={(tab = "providers") => setSettingsTab(tab)}
-          onLogout={() => void handleLogout()}
+          onLogout={() => void handleBackToWelcome()}
         />
       )}
 

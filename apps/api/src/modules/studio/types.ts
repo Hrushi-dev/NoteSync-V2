@@ -50,7 +50,7 @@ export const StudioGenerateOptionsSchema = z.object({
   tone: z.string().min(1).max(80).optional().default("informative"),
   subtype: z.string().min(1).max(60).optional(),
   count: z.number().int().min(1).max(50).optional(),
-  difficulty: z.enum(["easy", "medium", "hard"]).optional().default("medium"),
+  difficulty: z.enum(["easy", "medium", "hard", "mixed"]).optional().default("medium"),
   videoMode: z.enum(["narrated_slides", "ai_video"]).optional(),
   orientation: z.enum(["portrait", "landscape", "square"]).optional(),
   style: z.string().max(120).optional(),
@@ -98,7 +98,7 @@ export interface FlashcardItem {
   front: string;
   back: string;
   tag: string;
-  difficulty: "easy" | "medium" | "hard";
+  difficulty: "easy" | "medium" | "hard" | "mixed";
   ease: number;
   intervalDays: number;
   reps: number;
@@ -128,7 +128,7 @@ export interface QuizQuestion {
 export interface QuizContent {
   kind: "quiz";
   title: string;
-  difficulty: "easy" | "medium" | "hard";
+  difficulty: "easy" | "medium" | "hard" | "mixed";
   questions: QuizQuestion[];
   language: string;
   generatedAt: string;

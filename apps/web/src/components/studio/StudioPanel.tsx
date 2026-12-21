@@ -54,7 +54,33 @@ const TILE_ICONS: Record<string, typeof Headphones> = {
 type StudioArtifactWithEta = StudioArtifactRecord & {
   estimatedSeconds?: number;
   updatedAt?: string;
+  provider?: string | null;
+  model?: string | null;
 };
+
+function formatProviderBadge(provider?: string | null, model?: string | null): {
+  label: string;
+  cls: string;
+} | null {
+  if (!provider && !model) return null;
+  const p = (provider ?? "").toLowerCase();
+  const isLocal = p === "ollama";
+  const prefix = isLocal
+    ? "Local"
+    : p === "gemini" || p === "server_gemini"
+      ? "Gemini"
+      : p === "openrouter"
+        ? "OpenRouter"
+        : p || "AI";
+  return {
+    label: model ? `${prefix} · ${model}` : prefix,
+    cls: isLocal
+      ? "bg-emerald-500/15 text-emerald-300 border-emerald-400/25"
+      : p === "openrouter"
+        ? "bg-violet-500/15 text-violet-200 border-violet-400/25"
+        : "bg-indigo-500/15 text-indigo-200 border-indigo-400/25",
+  };
+}
 
 const DEFAULT_STUDIO_ETA: Record<string, { label: string; targetSec: number }> = {
   mind_map: { label: "~15–30s", targetSec: 25 },
@@ -344,6 +370,15 @@ export function StudioPanel({ notebookId, onCollapse, onAskChat, onOpenCamera, r
                                 ? `${a.status} · ${eta.label} (${formatElapsed(elapsedSec)} elapsed)`
                                 : a.status}
                             </span>
+                            {(() => {
+                              const badge = formatProviderBadge(a.provider, a.model);
+                              if (!badge) return null;
+                              return (
+                                <span className={`px-1.5 py-0.5 rounded border text-[9px] font-medium ${badge.cls}`}>
+                                  {badge.label}
+                                </span>
+                              );
+                            })()}
                           </div>
                           {busy && (
                             <div className="mt-1.5 space-y-1">

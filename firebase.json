@@ -8,8 +8,9 @@
       "emailPassword": true,
       "googleSignIn": {
         "oAuthBrandDisplayName": "NoteSync V2",
-        "supportEmail": "screampsyche.2007@gmail.com",
+        "supportEmail": "hrushikesh.leader@gmail.com",
         "authorizedRedirectUris": [
+          "https://notesync-v2-hrushi.firebaseapp.com/__/auth/handler",
           "http://localhost:5173"
         ]
       }

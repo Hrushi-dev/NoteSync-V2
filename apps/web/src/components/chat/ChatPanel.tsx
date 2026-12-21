@@ -10,6 +10,7 @@ import {
   AlertCircle,
   BookOpen,
   Square,
+  Cpu,
 } from "lucide-react";
 import { api, type NotebookItem } from "../../lib/api";
 
@@ -312,6 +313,8 @@ export function ChatPanel({
   const abortRef = useRef<AbortController | null>(null);
   const streamStartedAtRef = useRef<number | null>(null);
   const lastConsumedPending = useRef<number | null>(null);
+  const lastQuestionRef = useRef<string | null>(null);
+  const [switchingLocal, setSwitchingLocal] = useState(false);
 
   useEffect(() => {
     if (!streaming) return;
@@ -396,6 +399,7 @@ export function ChatPanel({
   const sendMessage = async (overrideText?: string) => {
     const q = (overrideText ?? input).trim();
     if (!q || streaming) return;
+    lastQuestionRef.current = q;
     setInput("");
     setError(null);
 
@@ -518,6 +522,11 @@ export function ChatPanel({
               ? payload
               : String((payload as Record<string, unknown>)?.error ?? (payload as Record<string, unknown>)?.message ?? "Chat error");
           setError(errMsg);
+          setMessages((prev) => prev.filter((m) => !(m.id === assistantMsgId && !m.content)));
+          setStreaming(false);
+          streamStartedAtRef.current = null;
+          setStreamStage(null);
+          setStreamEtaSec(null);
         }
       };
 
@@ -909,12 +918,73 @@ export function ChatPanel({
         )}
 
         {error && (
-          <div className="max-w-3xl mx-auto rounded-xl bg-red-500/10 border border-red-500/30 px-3.5 py-2.5 text-xs text-red-200 flex items-center gap-2">
-            <AlertCircle className="w-4 h-4 shrink-0" />
-            <span className="flex-1">{error}</span>
-            <button onClick={() => setError(null)} className="underline cursor-pointer">
-              Dismiss
-            </button>
+          <div className="max-w-3xl mx-auto rounded-xl bg-red-500/10 border border-red-500/30 px-4 py-3 text-xs text-red-200 space-y-2.5">
+            <div className="flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span className="flex-1">{error}</span>
+              <button onClick={() => setError(null)} className="underline cursor-pointer shrink-0">
+                Dismiss
+              </button>
+            </div>
+            {/timeout|aborted|503|504|429|high demand|overloaded|unavailable/i.test(error) && (
+              <div className="pt-2 border-t border-red-400/20 flex flex-wrap items-center justify-between gap-2 text-[#e6e7f0]">
+                <span className="inline-flex items-center gap-1.5 text-[11px] text-amber-200">
+                  <Cpu className="w-3.5 h-3.5" />
+                  Cloud model is busy or timed out. Want to switch to a local GPU model (Ollama) to keep working?
+                </span>
+                <button
+                  type="button"
+                  disabled={switchingLocal}
+                  onClick={async () => {
+                    setSwitchingLocal(true);
+                    try {
+                      const hw = await api<{
+                        ollamaReachable: boolean;
+                        ollamaUrl: string;
+                        installedLocalModels: string[];
+                      }>("/providers/hardware");
+                      if (!hw.ollamaReachable || hw.installedLocalModels.length === 0) {
+                        setError(
+                          "Ollama isn't running or has no local models installed yet. Open Settings → Local GPU Mode to install one."
+                        );
+                        return;
+                      }
+                      const chosen =
+                        hw.installedLocalModels.find((m) => /qwen2\.5:3b|llama3\.2:3b|gemma3:4b/i.test(m)) ??
+                        hw.installedLocalModels[0];
+                      await api("/providers/ollama", {
+                        method: "PUT",
+                        body: JSON.stringify({
+                          defaultChatModel: chosen,
+                          baseUrl: hw.ollamaUrl,
+                          enabled: true,
+                        }),
+                      });
+                      const current = await api<{ taskRoutes?: Record<string, { provider: string; model?: string }> }>("/providers");
+                      await api("/providers/routing", {
+                        method: "PATCH",
+                        body: JSON.stringify({
+                          ...(current.taskRoutes ?? {}),
+                          chat: { provider: "ollama", model: chosen },
+                        }),
+                      });
+                      setError(null);
+                      if (lastQuestionRef.current) {
+                        void sendMessage(lastQuestionRef.current);
+                      }
+                    } catch (err) {
+                      setError((err as Error).message);
+                    } finally {
+                      setSwitchingLocal(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-100 text-[11px] font-medium transition cursor-pointer disabled:opacity-50"
+                >
+                  <Cpu className="w-3.5 h-3.5" />
+                  {switchingLocal ? "Switching…" : "Switch to Local Model & Retry"}
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>

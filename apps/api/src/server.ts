@@ -154,13 +154,13 @@ const isEntrypoint = process.argv[1]?.replace(/\\/g, "/").endsWith("/server.ts")
 if (isEntrypoint) {
   buildApp()
     .then(async (app) => {
-      await app.listen({ port: env.PORT, host: env.HOST });
-      jobQueue.start(1000);
-      startCleanupWorker();
       app.addHook("onClose", async () => {
         stopCleanupWorker();
         jobQueue.stop();
       });
+      await app.listen({ port: env.PORT, host: env.HOST });
+      jobQueue.start(1000);
+      startCleanupWorker();
 
       const shutdown = async () => {
         await app.close().catch(() => {});

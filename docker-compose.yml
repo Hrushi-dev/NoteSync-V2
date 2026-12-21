@@ -1,0 +1,17 @@
+services:
+  notesync-api:
+    build: .
+    ports:
+      - "4000:4000"
+    env_file:
+      - .env
+    environment:
+      - NODE_ENV=production
+      - DATABASE_URL=file:/app/data/notesync.db
+      - STORAGE_DIR=/app/data/storage
+    volumes:
+      - notesync_data:/app/data
+    restart: unless-stopped
+
+volumes:
+  notesync_data:

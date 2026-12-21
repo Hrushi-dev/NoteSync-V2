@@ -1,0 +1,379 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — NoteSync V2
+// ===============================================================
+//
+// Zero-retention invariant:
+//   Cloud Firestore stores account/notebook metadata and content-free
+//   audit logs ONLY. Raw audio, board photos, transcripts, extracted
+//   document text, API keys, encrypted keys, OAuth refresh tokens, and
+//   password hashes MUST NEVER be stored in Firestore. Exported lecture
+//   assets live in the user's Google Drive; encrypted provider secrets
+//   live exclusively in the server database.
+//
+// Collection: /users/{userId}
+// Document ID: Firebase Auth UID (must equal `uid` field)
+// Fields:
+//   - uid: string (required, immutable, 1..128 chars, == userId)
+//   - email: string (required, valid email, 3..200 chars) - PII, owner-only
+//   - name: string (required, 1..80 chars)
+//   - avatarUrl: string | null (optional, http/https URL, 1..2048 chars)
+//   - createdAt: timestamp (required, immutable, recent on create)
+//   - updatedAt: timestamp (required, recent on create/update)
+//
+// Subcollection: /users/{userId}/settings/{settingId}
+// Document ID: setting identifier (e.g., "default")
+// Access: owner-only; parent /users/{userId} must exist (or be created
+//   in the same atomic batch) on create.
+// Fields (all secret fields strictly forbidden):
+//   - theme: string (optional, enum: 'dark' | 'light' | 'system')
+//   - defaultLanguage: string (optional, 2..10 chars)
+//   - retentionMode: string (optional, enum: 'zero' | 'days')
+//   - retentionDays: int (optional, 1..365)
+//   - driveUploadMode: string (optional, enum: 'auto' | 'manual')
+//   - updatedAt: timestamp (required, recent on create/update)
+// Forbidden fields (defense-in-depth):
+//   apiKey, encryptedApiKey, refreshToken, password, passwordHash
+//
+// Collection: /notebooks/{notebookId}
+// Document ID: notebook ID (auto-generated or cuid)
+// Queries assumed: where('ownerId', '==', uid) [optional orderBy/limit]
+// Fields (minimal metadata only; all raw content strictly forbidden):
+//   - title: string (required, 1..160 chars)
+//   - type: string (required, enum: 'standard' | 'lecture')
+//   - ownerId: string (required, immutable, 1..128 chars, == request.auth.uid)
+//   - retentionMode: string (required, enum: 'zero' | 'days')
+//   - driveFolderId: string | null (optional, 1..200 chars)
+//   - driveFolderUrl: string | null (optional, https URL, 1..2048 chars)
+//   - durationSec: int | null (optional, 0..604800 — max 7 days)
+//   - contentPurgedAt: timestamp | null (optional, <= request.time)
+//   - expiresAt: timestamp | null (optional, valid timestamp)
+//   - createdAt: timestamp (required, immutable, recent on create)
+//   - updatedAt: timestamp (required, recent on create/update)
+// Forbidden fields (defense-in-depth):
+//   transcript, extractedText, rawAudio, audioBytes, boardPhotoBytes
+//
+// Collection: /deletionLogs/{logId}
+// Document ID: deletion log ID (auto-generated or cuid)
+// Queries assumed: where('ownerId', '==', uid) [optional notebookId/orderBy/limit]
+// Access: owner can read and create only; immutable (no update/delete).
+// Fields (content-free verifiable deletion audit log):
+//   - entityType: string (required, enum: 'audio_chunk' | 'board_photo' | 'source' | 'artifact' | 'notebook' | 'orphan_blob')
+//   - entityId: string (required, 1..128 chars)
+//   - notebookId: string | null (optional, 1..128 chars)
+//   - ownerId: string (required, 1..128 chars, == request.auth.uid)
+//   - reason: string (required, enum: 'stt_complete' | 'drive_exported' | 'ttl_24h' | 'retention_expired' | 'user_purge')
+//   - deletedAt: timestamp (required, recent on create)
+//
+// Default fallback:
+//   All other paths and operations are denied.
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===========================================================
+    // Helper Functions
+    // ===========================================================
+
+    // Check if the request is from an authenticated Firebase Auth user
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated user owns the path-scoped user resource
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Check if the authenticated user owns the existing document via ownerId
+    function isResourceOwner() {
+      return isAuthenticated() &&
+             'ownerId' in resource.data &&
+             resource.data.ownerId is string &&
+             resource.data.ownerId == request.auth.uid;
+    }
+
+    // Ensure a parent user document exists (or is created in the same batch)
+    function parentUserExistsAfter(userId) {
+      return existsAfter(/databases/$(database)/documents/users/$(userId));
+    }
+
+    // Verify all required keys exist on the resulting document
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    // Enforce strict schema — reject any undefined/extraneous keys
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    // Ensure specified fields are not modified during an update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate bounded non-empty string
+    function isValidString(value, minLen, maxLen) {
+      return value is string &&
+             value.size() >= minLen &&
+             value.size() <= maxLen;
+    }
+
+    // Validate optional nullable bounded string
+    function isValidOptionalStringOrNull(data, field, minLen, maxLen) {
+      return !(field in data) ||
+             data[field] == null ||
+             isValidString(data[field], minLen, maxLen);
+    }
+
+    // Validate email format and length bound
+    function isValidEmail(email) {
+      return isValidString(email, 3, 200) &&
+             email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    // Validate HTTP/HTTPS URL format and length bound
+    function isValidUrl(url) {
+      return isValidString(url, 8, 2048) &&
+             (url.matches("^https://.*") || url.matches("^http://.*"));
+    }
+
+    // Validate HTTPS-only URL format and length bound (for Drive folder links)
+    function isValidHttpsUrl(url) {
+      return isValidString(url, 9, 2048) &&
+             url.matches("^https://.*");
+    }
+
+    // Validate a timestamp is recent (within last 5 minutes and not in the future)
+    // Clients should write FieldValue.serverTimestamp() for audit/lifecycle fields.
+    function isRecent(time) {
+      return time is timestamp &&
+             time > request.time - duration.value(5, 'm') &&
+             time <= request.time;
+    }
+
+    // Validate optional nullable timestamp that must not be in the future
+    function isValidPastOrPresentTimestampOrNull(data, field) {
+      return !(field in data) ||
+             data[field] == null ||
+             (data[field] is timestamp && data[field] <= request.time);
+    }
+
+    // Validate optional nullable timestamp (may be in the future, e.g., expiresAt)
+    function isValidOptionalTimestampOrNull(data, field) {
+      return !(field in data) ||
+             data[field] == null ||
+             data[field] is timestamp;
+    }
+
+    // ===========================================================
+    // Domain Validators (invoked on BOTH create and update)
+    // ===========================================================
+
+    // /users/{userId}
+    function isValidUser(data, userId) {
+      let allowedKeys = [
+        'uid',
+        'email',
+        'name',
+        'avatarUrl',
+        'createdAt',
+        'updatedAt'
+      ];
+      let requiredKeys = [
+        'uid',
+        'email',
+        'name',
+        'createdAt',
+        'updatedAt'
+      ];
+
+      return hasOnlyAllowedFields(data, allowedKeys) &&
+             hasRequiredFields(data, requiredKeys) &&
+             isValidString(data.uid, 1, 128) &&
+             data.uid == userId &&
+             isValidEmail(data.email) &&
+             isValidString(data.name, 1, 80) &&
+             (!('avatarUrl' in data) || data.avatarUrl == null || isValidUrl(data.avatarUrl)) &&
+             data.createdAt is timestamp &&
+             isRecent(data.updatedAt);
+    }
+
+    // /users/{userId}/settings/{settingId}
+    function isValidUserSettings(data) {
+      let allowedKeys = [
+        'theme',
+        'defaultLanguage',
+        'retentionMode',
+        'retentionDays',
+        'driveUploadMode',
+        'updatedAt'
+      ];
+      let forbiddenSecrets = [
+        'apiKey',
+        'encryptedApiKey',
+        'refreshToken',
+        'password',
+        'passwordHash'
+      ];
+
+      return !data.keys().hasAny(forbiddenSecrets) &&
+             hasOnlyAllowedFields(data, allowedKeys) &&
+             hasRequiredFields(data, ['updatedAt']) &&
+             (!('theme' in data) || data.theme in ['dark', 'light', 'system']) &&
+             (!('defaultLanguage' in data) || isValidString(data.defaultLanguage, 2, 10)) &&
+             (!('retentionMode' in data) || data.retentionMode in ['zero', 'days']) &&
+             (!('retentionDays' in data) || (data.retentionDays is int && data.retentionDays >= 1 && data.retentionDays <= 365)) &&
+             (!('driveUploadMode' in data) || data.driveUploadMode in ['auto', 'manual']) &&
+             isRecent(data.updatedAt);
+    }
+
+    // /notebooks/{notebookId}
+    function isValidNotebook(data) {
+      let allowedKeys = [
+        'title',
+        'type',
+        'ownerId',
+        'retentionMode',
+        'driveFolderId',
+        'driveFolderUrl',
+        'durationSec',
+        'contentPurgedAt',
+        'expiresAt',
+        'createdAt',
+        'updatedAt'
+      ];
+      let requiredKeys = [
+        'title',
+        'type',
+        'ownerId',
+        'retentionMode',
+        'createdAt',
+        'updatedAt'
+      ];
+      let forbiddenContent = [
+        'transcript',
+        'extractedText',
+        'rawAudio',
+        'audioBytes',
+        'boardPhotoBytes'
+      ];
+
+      return !data.keys().hasAny(forbiddenContent) &&
+             hasOnlyAllowedFields(data, allowedKeys) &&
+             hasRequiredFields(data, requiredKeys) &&
+             isValidString(data.title, 1, 160) &&
+             data.type in ['standard', 'lecture'] &&
+             isValidString(data.ownerId, 1, 128) &&
+             data.retentionMode in ['zero', 'days'] &&
+             isValidOptionalStringOrNull(data, 'driveFolderId', 1, 200) &&
+             (!('driveFolderUrl' in data) || data.driveFolderUrl == null || isValidHttpsUrl(data.driveFolderUrl)) &&
+             (!('durationSec' in data) || data.durationSec == null || (data.durationSec is int && data.durationSec >= 0 && data.durationSec <= 604800)) &&
+             isValidPastOrPresentTimestampOrNull(data, 'contentPurgedAt') &&
+             isValidOptionalTimestampOrNull(data, 'expiresAt') &&
+             data.createdAt is timestamp &&
+             isRecent(data.updatedAt);
+    }
+
+    // /deletionLogs/{logId}
+    function isValidDeletionLog(data) {
+      let allowedKeys = [
+        'entityType',
+        'entityId',
+        'notebookId',
+        'ownerId',
+        'reason',
+        'deletedAt'
+      ];
+      let requiredKeys = [
+        'entityType',
+        'entityId',
+        'ownerId',
+        'reason',
+        'deletedAt'
+      ];
+      let validEntityTypes = [
+        'audio_chunk',
+        'board_photo',
+        'source',
+        'artifact',
+        'notebook',
+        'orphan_blob'
+      ];
+      let validReasons = [
+        'stt_complete',
+        'drive_exported',
+        'ttl_24h',
+        'retention_expired',
+        'user_purge'
+      ];
+
+      return hasOnlyAllowedFields(data, allowedKeys) &&
+             hasRequiredFields(data, requiredKeys) &&
+             data.entityType in validEntityTypes &&
+             isValidString(data.entityId, 1, 128) &&
+             isValidOptionalStringOrNull(data, 'notebookId', 1, 128) &&
+             isValidString(data.ownerId, 1, 128) &&
+             data.reason in validReasons &&
+             isRecent(data.deletedAt);
+    }
+
+    // ===========================================================
+    // Collection Rules
+    // ===========================================================
+
+    // User profile metadata (contains email PII — strictly owner-only)
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+                       isValidUser(request.resource.data, userId) &&
+                       isRecent(request.resource.data.createdAt);
+      allow update: if isOwner(userId) &&
+                       areImmutableFieldsUnchanged(['uid', 'createdAt']) &&
+                       isValidUser(request.resource.data, userId);
+      allow delete: if isOwner(userId);
+
+      // User preferences (non-secret only; API keys/OAuth tokens forbidden)
+      match /settings/{settingId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+                         parentUserExistsAfter(userId) &&
+                         isValidUserSettings(request.resource.data);
+        allow update: if isOwner(userId) &&
+                         isValidUserSettings(request.resource.data);
+        allow delete: if isOwner(userId);
+      }
+    }
+
+    // Notebook minimal metadata (raw transcripts/audio/photos forbidden)
+    match /notebooks/{notebookId} {
+      allow read: if isResourceOwner();
+      allow create: if isAuthenticated() &&
+                       isValidNotebook(request.resource.data) &&
+                       request.resource.data.ownerId == request.auth.uid &&
+                       isRecent(request.resource.data.createdAt);
+      allow update: if isResourceOwner() &&
+                       areImmutableFieldsUnchanged(['ownerId', 'createdAt']) &&
+                       isValidNotebook(request.resource.data);
+      allow delete: if isResourceOwner();
+    }
+
+    // Content-free verifiable deletion audit logs (append-only, immutable)
+    match /deletionLogs/{logId} {
+      allow read: if isResourceOwner();
+      allow create: if isAuthenticated() &&
+                       isValidDeletionLog(request.resource.data) &&
+                       request.resource.data.ownerId == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    // Default deny fallback for all other collections and subcollections
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

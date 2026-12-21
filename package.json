@@ -1,0 +1,23 @@
+{
+  "name": "notesync-v2",
+  "private": true,
+  "version": "0.1.0",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -k -n api,web -c blue,magenta \"npm run dev -w @notesync/api\" \"npm run dev -w @notesync/web\"",
+    "dev:api": "npm run dev -w @notesync/api",
+    "dev:web": "npm run dev -w @notesync/web",
+    "build": "npm run build -w @notesync/shared && npm run build -w @notesync/api && npm run build -w @notesync/web",
+    "test": "npm run test -w @notesync/api",
+    "typecheck": "npm run typecheck -w @notesync/shared && npm run typecheck -w @notesync/api && npm run typecheck -w @notesync/web",
+    "db:generate": "npm run db:generate -w @notesync/api",
+    "db:push": "npm run db:push -w @notesync/api"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "typescript": "^5.8.2"
+  }
+}

@@ -1,0 +1,38 @@
+{
+  "name": "@notesync/api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/server.ts",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/server.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "db:generate": "prisma generate",
+    "db:push": "node scripts/db-push.mjs",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@fastify/cookie": "^11.1.6",
+    "@fastify/cors": "^11.4.3",
+    "@fastify/multipart": "^10.1.10",
+    "@google/genai": "^3.12.0",
+    "@notesync/shared": "*",
+    "@prisma/client": "6.19.3",
+    "dotenv": "^16.4.7",
+    "fastify": "^5.12.10",
+    "firebase-admin": "^14.7.0",
+    "jszip": "^3.10.2",
+    "mammoth": "^1.13.1",
+    "pdf-parse": "^1.1.1",
+    "pino": "^9.6.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "@types/pdf-parse": "^1.1.4",
+    "prisma": "6.19.3",
+    "tsx": "^4.19.3",
+    "vitest": "^5.1.2"
+  }
+}

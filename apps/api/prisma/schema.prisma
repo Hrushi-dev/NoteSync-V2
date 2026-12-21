@@ -1,0 +1,385 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id           String               @id @default(cuid())
+  email        String               @unique
+  passwordHash String?
+  name         String
+  avatarUrl    String?
+  googleSub    String?              @unique
+  firebaseUid  String?              @unique
+  createdAt    DateTime             @default(now())
+  updatedAt    DateTime             @updatedAt
+
+  sessions     Session[]
+  settings     UserSettings?
+  providers    UserProviderConfig[]
+  driveConn    DriveConnection?
+  notebooks    Notebook[]
+  jobs         Job[]
+  usageRecords UsageRecord[]
+}
+
+model Session {
+  id        String   @id @default(cuid())
+  userId    String
+  tokenHash String   @unique
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model UserSettings {
+  id                         String    @id @default(cuid())
+  userId                     String    @unique
+  theme                      String    @default("dark")
+  defaultLanguage            String    @default("en")
+  chatModel                  String?
+  embedModel                 String?
+  ttsModel                   String?
+  imageModel                 String?
+  videoModel                 String?
+  retentionMode              String    @default("zero") // zero | days
+  retentionDays              Int       @default(7)
+  driveUploadMode            String    @default("auto") // auto | manual
+  driveUploadTypesJson       String    @default("[\"summary\",\"study_guide\",\"transcript\",\"slides\",\"flashcards\",\"quiz\",\"mind_map\",\"audio\",\"board_photos\"]")
+  taskRoutesJson             String    @default("{}")
+  recordingConsentAcceptedAt DateTime?
+  updatedAt                  DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model UserProviderConfig {
+  id                String    @id @default(cuid())
+  userId            String
+  provider          String    // gemini | openrouter | openai_compatible | ollama
+  label             String
+  baseUrl           String?
+  encryptedApiKey   String?
+  keyHint           String?
+  enabled           Boolean   @default(true)
+  defaultChatModel  String?
+  defaultEmbedModel String?
+  lastTestedAt      DateTime?
+  lastTestOk        Boolean?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, provider])
+  @@index([userId])
+}
+
+model DriveConnection {
+  id                    String    @id @default(cuid())
+  userId                String    @unique
+  googleEmail           String
+  encryptedRefreshToken String
+  scope                 String
+  rootFolderId          String?
+  connectedAt           DateTime  @default(now())
+  revokedAt             DateTime?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model Notebook {
+  id              String    @id @default(cuid())
+  ownerId         String
+  title           String    @default("Untitled notebook")
+  type            String    @default("standard") // standard | lecture
+  lectureDate     DateTime?
+  timezone        String?
+  durationSec     Int?
+  languagesJson   String?
+  retentionMode   String    @default("zero")
+  expiresAt       DateTime?
+  driveFolderId   String?
+  driveFolderUrl  String?
+  contentPurgedAt DateTime?
+  chatConfigJson  String    @default("{\"style\":\"default\",\"length\":\"default\",\"persona\":\"\"}")
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  owner           User             @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  sources         Source[]
+  notes           Note[]
+  messages        ChatMessage[]
+  studioArtifacts StudioArtifact[]
+  lectureSessions LectureSession[]
+  driveExports    DriveExport[]
+  shareLinks      ShareLink[]
+  usageRecords    UsageRecord[]
+
+  @@index([ownerId])
+  @@index([expiresAt])
+}
+
+model Source {
+  id                  String    @id @default(cuid())
+  notebookId          String
+  type                String    // pdf | docx | pptx | txt | md | csv | epub | image | audio | video | url | youtube | drive | text | research | lecture_transcript | board_photo
+  title               String
+  originalUrl         String?
+  selected            Boolean   @default(true)
+  status              String    @default("queued") // queued | processing | ready | failed | purged
+  blobKey             String?
+  mimeType            String?
+  sizeBytes           Int?
+  wordCount           Int       @default(0)
+  pageCount           Int?
+  durationSec         Int?
+  summary             String?
+  topicsJson          String?
+  extractedText       String?
+  lectureTimestampSec Int?
+  error               String?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+  purgedAt            DateTime?
+
+  notebook Notebook      @relation(fields: [notebookId], references: [id], onDelete: Cascade)
+  chunks   SourceChunk[]
+
+  @@index([notebookId])
+}
+
+model SourceChunk {
+  id           String   @id @default(cuid())
+  sourceId     String
+  notebookId   String
+  chunkIndex   Int
+  content      String?
+  tokenCount   Int      @default(0)
+  pageNumber   Int?
+  startSec     Int?
+  endSec       Int?
+  heading      String?
+  embeddingJson String? // Vector store payload (abstracted VectorStore supports sqlite-vec/pgvector)
+  createdAt    DateTime @default(now())
+
+  source Source @relation(fields: [sourceId], references: [id], onDelete: Cascade)
+
+  @@index([sourceId])
+  @@index([notebookId])
+}
+
+model Note {
+  id         String   @id @default(cuid())
+  notebookId String
+  title      String
+  content    String?
+  sourceId   String?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  notebook Notebook @relation(fields: [notebookId], references: [id], onDelete: Cascade)
+
+  @@index([notebookId])
+}
+
+model ChatMessage {
+  id            String   @id @default(cuid())
+  notebookId    String
+  role          String   // user | assistant
+  content       String?
+  citationsJson String?
+  followUpsJson String?
+  usageId       String?
+  createdAt     DateTime @default(now())
+
+  notebook Notebook @relation(fields: [notebookId], references: [id], onDelete: Cascade)
+
+  @@index([notebookId])
+}
+
+model StudioArtifact {
+  id               String    @id @default(cuid())
+  notebookId       String
+  type             String
+  subtype          String?
+  title            String
+  status           String    @default("queued") // queued | generating | ready | failed | purged
+  optionsJson      String    @default("{}")
+  blobKeysJson     String?
+  contentJson      String?
+  driveFileIdsJson String?
+  error            String?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+  purgedAt         DateTime?
+
+  notebook Notebook @relation(fields: [notebookId], references: [id], onDelete: Cascade)
+
+  @@index([notebookId])
+}
+
+model LectureSession {
+  id                 String    @id @default(cuid())
+  notebookId         String
+  ownerId            String
+  title              String
+  status             String    @default("recording")
+  startedAt          DateTime  @default(now())
+  endedAt            DateTime?
+  timezone           String    @default("UTC")
+  durationSec        Int       @default(0)
+  expectedChunks     Int       @default(0)
+  stitchStatus       String    @default("pending")
+  extractionsJson    String?
+  autoPackagesJson   String    @default("[]")
+  consentConfirmedAt DateTime
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  notebook Notebook       @relation(fields: [notebookId], references: [id], onDelete: Cascade)
+  chunks   LectureChunk[]
+
+  @@index([notebookId])
+  @@index([ownerId])
+}
+
+model LectureChunk {
+  id               String    @id @default(cuid())
+  lectureSessionId String
+  sequence         Int
+  startOffsetSec   Int
+  durationSec      Int
+  overlapSec       Int       @default(0)
+  tempBlobKey      String?
+  status           String    @default("uploading")
+  transcriptText   String?
+  language         String?
+  retries          Int       @default(0)
+  audioExpiresAt   DateTime
+  audioDeletedAt   DateTime?
+  error            String?
+  createdAt        DateTime  @default(now())
+
+  session LectureSession @relation(fields: [lectureSessionId], references: [id], onDelete: Cascade)
+
+  @@unique([lectureSessionId, sequence])
+  @@index([audioExpiresAt])
+}
+
+model DriveExport {
+  id          String            @id @default(cuid())
+  notebookId  String
+  status      String            @default("pending")
+  folderId    String?
+  folderUrl   String?
+  folderName  String
+  startedAt   DateTime          @default(now())
+  completedAt DateTime?
+
+  notebook Notebook          @relation(fields: [notebookId], references: [id], onDelete: Cascade)
+  files    DriveExportFile[]
+
+  @@index([notebookId])
+}
+
+model DriveExportFile {
+  id            String   @id @default(cuid())
+  driveExportId String
+  fileName      String
+  relativePath  String
+  artifactId    String?
+  sourceId      String?
+  mimeType      String
+  status        String   @default("pending")
+  driveFileId   String?
+  resumableUri  String?
+  bytesUploaded Int      @default(0)
+  totalBytes    Int      @default(0)
+  retries       Int      @default(0)
+  error         String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  export DriveExport @relation(fields: [driveExportId], references: [id], onDelete: Cascade)
+
+  @@index([driveExportId])
+}
+
+model Job {
+  id          String    @id @default(cuid())
+  notebookId  String?
+  userId      String
+  type        String
+  status      String    @default("queued") // queued | running | completed | failed | cancelled
+  progress    Int       @default(0)
+  stage       String?
+  payloadJson String    @default("{}")
+  resultJson  String?
+  attempts    Int       @default(0)
+  maxAttempts Int       @default(3)
+  runAt       DateTime  @default(now())
+  lockedAt    DateTime?
+  error       String?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([status, runAt])
+  @@index([notebookId])
+}
+
+model UsageRecord {
+  id               String   @id @default(cuid())
+  userId           String
+  notebookId       String?
+  provider         String
+  operation        String
+  model            String
+  inputTokens      Int      @default(0)
+  outputTokens     Int      @default(0)
+  estimatedCostUsd Float    @default(0)
+  createdAt        DateTime @default(now())
+
+  user     User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  notebook Notebook? @relation(fields: [notebookId], references: [id], onDelete: SetNull)
+
+  @@index([userId])
+  @@index([notebookId])
+}
+
+model ShareLink {
+  id         String    @id @default(cuid())
+  notebookId String
+  artifactId String?
+  tokenHash  String    @unique
+  role       String    @default("viewer")
+  expiresAt  DateTime?
+  revokedAt  DateTime?
+  createdAt  DateTime  @default(now())
+
+  notebook Notebook @relation(fields: [notebookId], references: [id], onDelete: Cascade)
+
+  @@index([notebookId])
+}
+
+model DeletionLog {
+  id         String   @id @default(cuid())
+  entityType String   // audio_chunk | board_photo | source | artifact | notebook | orphan_blob
+  entityId   String
+  notebookId String?
+  reason     String   // stt_complete | drive_exported | ttl_24h | retention_expired | user_purge
+  deletedAt  DateTime @default(now())
+
+  @@index([notebookId])
+  @@index([deletedAt])
+}

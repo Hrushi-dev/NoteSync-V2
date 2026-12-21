@@ -12,7 +12,7 @@ import {
   AlertTriangle,
 } from "lucide-react";
 import type { NotebookItem, User } from "../lib/api";
-import { listUnfinishedLectures } from "../lib/offlineRecorder";
+import { clearUnfinishedRecordings, listUnfinishedLectures } from "../lib/offlineRecorder";
 import { LectureRecorderModal } from "./lecture/LectureRecorderModal";
 
 interface Props {
@@ -39,11 +39,29 @@ export function HomeView({
   const [query, setQuery] = useState("");
   const [showLectureModal, setShowLectureModal] = useState(false);
   const [unfinishedCount, setUnfinishedCount] = useState(0);
+  const [deletingUnfinished, setDeletingUnfinished] = useState(false);
   const [createdLectureId, setCreatedLectureId] = useState<string | null>(null);
 
   useEffect(() => {
     void listUnfinishedLectures().then((items) => setUnfinishedCount(items.length));
   }, [showLectureModal]);
+
+  const handleDeleteUnfinished = async () => {
+    if (deletingUnfinished || unfinishedCount === 0) return;
+    const msg =
+      unfinishedCount === 1
+        ? "Delete this unfinished offline recording? This cannot be undone."
+        : `Delete all ${unfinishedCount} unfinished offline recordings? This cannot be undone.`;
+    if (!confirm(msg)) return;
+    setDeletingUnfinished(true);
+    try {
+      await clearUnfinishedRecordings();
+      const remaining = await listUnfinishedLectures();
+      setUnfinishedCount(remaining.length);
+    } finally {
+      setDeletingUnfinished(false);
+    }
+  };
 
   const filtered = notebooks.filter((n) =>
     n.title.toLowerCase().includes(query.trim().toLowerCase())
@@ -113,12 +131,24 @@ export function HomeView({
               <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0" />
               You have {unfinishedCount} unfinished lecture recording{unfinishedCount === 1 ? "" : "s"} saved offline.
             </span>
-            <button
-              onClick={() => setShowLectureModal(true)}
-              className="px-3 py-1 rounded-full bg-amber-400 text-[#131316] text-xs font-semibold cursor-pointer"
-            >
-              Resume or recover
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => setShowLectureModal(true)}
+                className="px-3 py-1 rounded-full bg-amber-400 hover:bg-amber-300 text-[#131316] text-xs font-semibold transition cursor-pointer"
+              >
+                Resume or recover
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleDeleteUnfinished()}
+                disabled={deletingUnfinished}
+                title="Delete unfinished recording"
+                aria-label="Delete unfinished recording"
+                className="p-1.5 rounded-full bg-red-500/15 hover:bg-red-500/25 border border-red-400/30 text-red-200 hover:text-red-100 disabled:opacity-50 transition cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
         )}
 

@@ -688,6 +688,7 @@ export function WorkspaceView({
           notebookId={notebook.id}
           onClose={() => setShowAddSource(false)}
           onAdded={() => void loadData()}
+          onStartRecording={() => setShowLectureModal(true)}
         />
       )}
 

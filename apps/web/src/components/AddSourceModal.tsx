@@ -1,15 +1,16 @@
 import { useState, useRef, type FormEvent } from "react";
-import { X, Upload, Globe, PlayCircle, FileText } from "lucide-react";
+import { X, Upload, Globe, PlayCircle, FileText, Mic, ShieldCheck } from "lucide-react";
 import { api } from "../lib/api";
 
 interface Props {
   notebookId: string;
   onClose: () => void;
   onAdded: () => void;
+  onStartRecording?: () => void;
 }
 
-export function AddSourceModal({ notebookId, onClose, onAdded }: Props) {
-  const [tab, setTab] = useState<"upload" | "url" | "youtube" | "text">("upload");
+export function AddSourceModal({ notebookId, onClose, onAdded, onStartRecording }: Props) {
+  const [tab, setTab] = useState<"upload" | "url" | "youtube" | "text" | "record">("upload");
   const [url, setUrl] = useState("");
   const [title, setTitle] = useState("");
   const [text, setText] = useState("");
@@ -74,12 +75,13 @@ export function AddSourceModal({ notebookId, onClose, onAdded }: Props) {
           </button>
         </div>
 
-        <div className="grid grid-cols-4 gap-1.5 p-1 rounded-xl bg-[#131316] mb-5 border border-white/5">
+        <div className="grid grid-cols-5 gap-1 p-1 rounded-xl bg-[#131316] mb-5 border border-white/5">
           {[
             { id: "upload", label: "Upload", icon: Upload },
             { id: "url", label: "Website", icon: Globe },
             { id: "youtube", label: "YouTube", icon: PlayCircle },
             { id: "text", label: "Paste text", icon: FileText },
+            { id: "record", label: "Record", icon: Mic },
           ].map(({ id, label, icon: Icon }) => (
             <button
               key={id}
@@ -88,17 +90,54 @@ export function AddSourceModal({ notebookId, onClose, onAdded }: Props) {
                 setTab(id as typeof tab);
                 setError(null);
               }}
-              className={`flex items-center justify-center gap-1.5 py-2 text-xs font-medium rounded-lg transition cursor-pointer ${
-                tab === id ? "bg-[#26272f] text-white" : "text-[#989aa6] hover:text-white"
+              className={`flex items-center justify-center gap-1 px-1.5 py-2 text-[11px] sm:text-xs font-medium rounded-lg transition cursor-pointer whitespace-nowrap ${
+                tab === id
+                  ? id === "record"
+                    ? "bg-rose-500/20 text-rose-200 border border-rose-500/30"
+                    : "bg-[#26272f] text-white"
+                  : "text-[#989aa6] hover:text-white"
               }`}
             >
-              <Icon className="w-3.5 h-3.5" />
-              {label}
+              <Icon className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">{label}</span>
             </button>
           ))}
         </div>
 
-        {tab === "upload" ? (
+        {tab === "record" ? (
+          <div className="rounded-2xl bg-[#131316] border border-white/10 p-6 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="h-10 w-10 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-300 flex items-center justify-center shrink-0">
+                <Mic className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-semibold text-white">Record a lecture or voice note</h3>
+                <p className="text-xs text-[#989aa6] mt-1 leading-relaxed">
+                  See an <span className="text-white font-medium">instant live transcript</span> as you speak while 30-second offline-safe chunks transcribe in the background.
+                </p>
+              </div>
+            </div>
+
+            <div className="rounded-xl bg-emerald-500/8 border border-emerald-400/20 px-3.5 py-2.5 flex items-start gap-2.5 text-xs text-emerald-200/95">
+              <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5 text-emerald-300" />
+              <span>
+                Zero audio retention after STT — raw audio chunks are wiped from the server and browser IndexedDB as soon as transcription completes.
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onStartRecording?.();
+              }}
+              className="w-full py-3 rounded-xl bg-rose-500 hover:bg-rose-400 text-white text-sm font-semibold flex items-center justify-center gap-2 transition cursor-pointer"
+            >
+              <Mic className="w-4 h-4" />
+              Start Recording
+            </button>
+          </div>
+        ) : tab === "upload" ? (
           <div
             onDragOver={(e) => e.preventDefault()}
             onDrop={(e) => {

@@ -19,10 +19,14 @@ import {
   chooseSupportedAudioMimeType,
   clearLectureOfflineData,
   flushPendingChunks,
+  formatLiveTranscriptSegments,
+  formatTranscriptTimestamp,
   getPendingChunks,
   listUnfinishedLectures,
   saveAudioChunk,
   saveLectureMeta,
+  saveLiveTranscriptSegments,
+  type LiveTranscriptSegment,
   type StoredLectureMeta,
 } from "../../lib/offlineRecorder";
 import { CameraModal } from "../camera/CameraModal";
@@ -49,6 +53,53 @@ const AUTO_PACKAGE_OPTIONS = [
 
 type Stage = "setup" | "recording" | "finish" | "processing" | "done";
 
+interface SpeechRecognitionAlternativeLike {
+  transcript: string;
+}
+
+interface SpeechRecognitionResultLike {
+  isFinal: boolean;
+  length: number;
+  [index: number]: SpeechRecognitionAlternativeLike;
+}
+
+interface SpeechRecognitionEventLike {
+  resultIndex: number;
+  results: {
+    length: number;
+    [index: number]: SpeechRecognitionResultLike;
+  };
+}
+
+interface SpeechRecognitionErrorEventLike {
+  error?: string;
+}
+
+interface SpeechRecognitionLike {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((event: SpeechRecognitionErrorEventLike) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
+type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
+
+function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
+  if (typeof window === "undefined") return null;
+  const w = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionCtor;
+    webkitSpeechRecognition?: SpeechRecognitionCtor;
+  };
+  return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
+}
+
+const SPEECH_UNAVAILABLE_MSG =
+  "Instant preview unavailable in this browser — 30s server transcription is still running";
+
 function formatTimer(sec: number): string {
   const h = Math.floor(sec / 3600);
   const m = Math.floor((sec % 3600) / 60);
@@ -73,8 +124,12 @@ export function LectureRecorderModal({ onClose, onFinished }: Props) {
   const [offlinePendingCount, setOfflinePendingCount] = useState(0);
   const [uploadedCount, setUploadedCount] = useState(0);
   const [isOnline, setIsOnline] = useState(typeof navigator !== "undefined" ? navigator.onLine : true);
-  const [showLiveTranscript, setShowLiveTranscript] = useState(false);
+  const [showLiveTranscript, setShowLiveTranscript] = useState(true);
   const [liveTranscript, setLiveTranscript] = useState("");
+  const [liveSegments, setLiveSegments] = useState<LiveTranscriptSegment[]>([]);
+  const [interimTranscript, setInterimTranscript] = useState("");
+  const [speechNotice, setSpeechNotice] = useState<string | null>(null);
+  const [speechActive, setSpeechActive] = useState(false);
   const [showCamera, setShowCamera] = useState(false);
   const [boardPhotoCount, setBoardPhotoCount] = useState(0);
   const [error, setError] = useState<string | null>(null);
@@ -99,6 +154,14 @@ export function LectureRecorderModal({ onClose, onFinished }: Props) {
   const mimeRef = useRef("audio/webm");
   const lectureIdRef = useRef<string | null>(null);
   const chunkStartOffsetRef = useRef(0);
+  const stageRef = useRef<Stage>("setup");
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const speechRestartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const shouldListenRef = useRef(false);
+  const speechConsecutiveErrorsRef = useRef(0);
+  const liveSegmentsRef = useRef<LiveTranscriptSegment[]>([]);
+  const interimTranscriptRef = useRef("");
+  const transcriptBoxRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     elapsedRef.current = elapsedSec;
@@ -109,6 +172,20 @@ export function LectureRecorderModal({ onClose, onFinished }: Props) {
   useEffect(() => {
     lectureIdRef.current = lectureId;
   }, [lectureId]);
+  useEffect(() => {
+    stageRef.current = stage;
+  }, [stage]);
+  useEffect(() => {
+    liveSegmentsRef.current = liveSegments;
+  }, [liveSegments]);
+  useEffect(() => {
+    interimTranscriptRef.current = interimTranscript;
+  }, [interimTranscript]);
+  useEffect(() => {
+    if (showLiveTranscript && transcriptBoxRef.current) {
+      transcriptBoxRef.current.scrollTop = transcriptBoxRef.current.scrollHeight;
+    }
+  }, [showLiveTranscript, liveSegments, interimTranscript, liveTranscript]);
 
   useEffect(() => {
     void listUnfinishedLectures().then(setRecoverable);
@@ -146,7 +223,157 @@ export function LectureRecorderModal({ onClose, onFinished }: Props) {
     return () => clearInterval(t);
   }, [showLiveTranscript, lectureId, stage]);
 
+  const stopSpeechRecognition = (flushInterim = false) => {
+    shouldListenRef.current = false;
+    if (speechRestartTimerRef.current) {
+      clearTimeout(speechRestartTimerRef.current);
+      speechRestartTimerRef.current = null;
+    }
+    const rec = recognitionRef.current;
+    recognitionRef.current = null;
+    if (rec) {
+      rec.onresult = null;
+      rec.onerror = null;
+      rec.onend = null;
+      try {
+        rec.stop();
+      } catch {
+        // ignore
+      }
+    }
+    setSpeechActive(false);
+
+    if (flushInterim) {
+      const pending = interimTranscriptRef.current.trim();
+      const last = liveSegmentsRef.current[liveSegmentsRef.current.length - 1];
+      if (pending && (!last || last.text.trim() !== pending)) {
+        const seg: LiveTranscriptSegment = {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          timestampSec: elapsedRef.current,
+          text: pending,
+          createdAt: Date.now(),
+        };
+        const next = [...liveSegmentsRef.current, seg];
+        liveSegmentsRef.current = next;
+        setLiveSegments(next);
+        if (lectureIdRef.current) {
+          void saveLiveTranscriptSegments(lectureIdRef.current, next, elapsedRef.current);
+        }
+      }
+    }
+    interimTranscriptRef.current = "";
+    setInterimTranscript("");
+  };
+
+  const startSpeechRecognition = () => {
+    const Ctor = getSpeechRecognitionCtor();
+    if (!Ctor) {
+      setSpeechNotice(SPEECH_UNAVAILABLE_MSG);
+      setSpeechActive(false);
+      return;
+    }
+
+    stopSpeechRecognition(false);
+    shouldListenRef.current = true;
+    speechConsecutiveErrorsRef.current = 0;
+    setSpeechNotice(null);
+
+    const launch = () => {
+      if (!shouldListenRef.current || stageRef.current !== "recording" || pausedRef.current) return;
+      try {
+        const rec = new Ctor();
+        rec.continuous = true;
+        rec.interimResults = true;
+        rec.lang = typeof navigator !== "undefined" && navigator.language ? navigator.language : "en-US";
+
+        rec.onresult = (event) => {
+          speechConsecutiveErrorsRef.current = 0;
+          setSpeechNotice(null);
+          let interim = "";
+          const newlyFinal: LiveTranscriptSegment[] = [];
+
+          for (let i = event.resultIndex; i < event.results.length; i++) {
+            const result = event.results[i];
+            const piece = result?.[0]?.transcript ?? "";
+            if (!piece) continue;
+            if (result.isFinal) {
+              const trimmed = piece.trim();
+              if (trimmed) {
+                newlyFinal.push({
+                  id: `${Date.now()}-${i}-${Math.random().toString(36).slice(2, 7)}`,
+                  timestampSec: elapsedRef.current,
+                  text: trimmed,
+                  createdAt: Date.now(),
+                });
+              }
+            } else {
+              interim += piece;
+            }
+          }
+
+          if (newlyFinal.length > 0) {
+            const next = [...liveSegmentsRef.current, ...newlyFinal];
+            liveSegmentsRef.current = next;
+            setLiveSegments(next);
+            if (lectureIdRef.current) {
+              void saveLiveTranscriptSegments(lectureIdRef.current, next, elapsedRef.current);
+            }
+          }
+          const trimmedInterim = interim.trim();
+          interimTranscriptRef.current = trimmedInterim;
+          setInterimTranscript(trimmedInterim);
+        };
+
+        rec.onerror = (event) => {
+          const code = event?.error ?? "";
+          if (code === "not-allowed" || code === "service-not-allowed") {
+            setSpeechNotice(SPEECH_UNAVAILABLE_MSG);
+            shouldListenRef.current = false;
+            setSpeechActive(false);
+            return;
+          }
+          if (code === "no-speech" || code === "aborted") {
+            return;
+          }
+          speechConsecutiveErrorsRef.current += 1;
+          if (speechConsecutiveErrorsRef.current >= 3) {
+            setSpeechNotice(SPEECH_UNAVAILABLE_MSG);
+            shouldListenRef.current = false;
+            setSpeechActive(false);
+          }
+        };
+
+        rec.onend = () => {
+          interimTranscriptRef.current = "";
+          setInterimTranscript("");
+          if (recognitionRef.current === rec) {
+            recognitionRef.current = null;
+          }
+          if (shouldListenRef.current && stageRef.current === "recording" && !pausedRef.current) {
+            setSpeechActive(false);
+            speechRestartTimerRef.current = setTimeout(() => {
+              launch();
+            }, 250);
+          } else {
+            setSpeechActive(false);
+          }
+        };
+
+        recognitionRef.current = rec;
+        rec.start();
+        setSpeechActive(true);
+      } catch {
+        setSpeechNotice(SPEECH_UNAVAILABLE_MSG);
+        shouldListenRef.current = false;
+        setSpeechActive(false);
+      }
+    };
+
+    launch();
+  };
+
   const cleanupMedia = () => {
+    stopSpeechRecognition(false);
     if (rafRef.current) cancelAnimationFrame(rafRef.current);
     rafRef.current = null;
     if (chunkTimerRef.current) clearInterval(chunkTimerRef.current);
@@ -315,6 +542,16 @@ export function LectureRecorderModal({ onClose, onFinished }: Props) {
       }
       if (!id || !nbId) throw new Error("Server did not return a lecture session ID");
 
+      const restoredSegments = resumeMeta?.liveTranscriptSegments ?? [];
+      liveSegmentsRef.current = restoredSegments;
+      setLiveSegments(restoredSegments);
+      setLiveTranscript("");
+      setInterimTranscript("");
+      interimTranscriptRef.current = "";
+      setSpeechNotice(null);
+      setPaused(false);
+      pausedRef.current = false;
+
       setLectureId(id);
       setNotebookId(nbId);
       lectureIdRef.current = id;
@@ -337,6 +574,7 @@ export function LectureRecorderModal({ onClose, onFinished }: Props) {
         elapsedSec: resumeMeta?.elapsedSec ?? 0,
         consentConfirmed: true,
         status: "recording",
+        liveTranscriptSegments: restoredSegments,
         updatedAt: Date.now(),
       });
 
@@ -351,7 +589,9 @@ export function LectureRecorderModal({ onClose, onFinished }: Props) {
         }
       }, 1000);
 
+      stageRef.current = "recording";
       setStage("recording");
+      startSpeechRecognition();
     } catch (err) {
       setError((err as Error).message);
     }
@@ -367,19 +607,25 @@ export function LectureRecorderModal({ onClose, onFinished }: Props) {
     if (!rec) return;
     if (paused) {
       if (rec.state === "paused") rec.resume();
+      pausedRef.current = false;
       setPaused(false);
+      startSpeechRecognition();
     } else {
       if (rec.state === "recording") rec.pause();
+      pausedRef.current = true;
       setPaused(true);
+      stopSpeechRecognition(true);
     }
   };
 
   const stopAndReviewFinish = () => {
+    stopSpeechRecognition(true);
     if (chunkTimerRef.current) clearInterval(chunkTimerRef.current);
     if (clockTimerRef.current) clearInterval(clockTimerRef.current);
     if (recorderRef.current && recorderRef.current.state !== "inactive") {
       recorderRef.current.stop();
     }
+    stageRef.current = "finish";
     setStage("finish");
   };
 
@@ -405,9 +651,14 @@ export function LectureRecorderModal({ onClose, onFinished }: Props) {
 
       setProcessSteps((s) => s.map((st, i) => (i <= 1 ? { ...st, status: "done" } : i === 2 ? { ...st, status: "active" } : st)));
 
+      const liveTranscriptText = formatLiveTranscriptSegments(liveSegmentsRef.current);
       await api(`/lectures/${lectureId}/finish`, {
         method: "POST",
-        body: JSON.stringify({ title: title.trim() || "Lecture", autoPackages: selectedPackages }),
+        body: JSON.stringify({
+          title: title.trim() || "Lecture",
+          autoPackages: selectedPackages,
+          ...(liveTranscriptText ? { liveTranscript: liveTranscriptText } : {}),
+        }),
       });
 
       setProcessSteps((s) => s.map((st) => ({ ...st, status: "done" })));
@@ -634,8 +885,61 @@ export function LectureRecorderModal({ onClose, onFinished }: Props) {
               </button>
 
               {showLiveTranscript && (
-                <div className="rounded-2xl bg-[#131316] border border-white/8 p-4 max-h-40 overflow-y-auto text-xs text-[#dcdde7] whitespace-pre-wrap leading-relaxed">
-                  {liveTranscript || "Waiting for the first 30s chunk to transcribe…"}
+                <div className="space-y-2">
+                  <div
+                    ref={transcriptBoxRef}
+                    className="rounded-2xl bg-[#131316] border border-white/8 p-4 max-h-48 overflow-y-auto text-xs text-[#dcdde7] leading-relaxed space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between gap-2 pb-1.5 mb-1 border-b border-white/6 text-[10px] text-[#8d90a0]">
+                      <span className="inline-flex items-center gap-1.5 font-medium uppercase tracking-wide">
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            paused
+                              ? "bg-amber-400"
+                              : speechActive
+                                ? "bg-emerald-400 animate-pulse"
+                                : "bg-[#6d7080]"
+                          }`}
+                        />
+                        {paused ? "Paused" : speechActive ? "Live transcript" : "Server transcript"}
+                      </span>
+                      {liveSegments.length > 0 && (
+                        <span>{liveSegments.length} line{liveSegments.length === 1 ? "" : "s"} saved offline</span>
+                      )}
+                    </div>
+
+                    {liveSegments.length > 0 || interimTranscript ? (
+                      <>
+                        {liveSegments.map((seg) => (
+                          <div key={seg.id} className="whitespace-pre-wrap break-words">
+                            <span className="font-mono text-[10px] text-rose-300/80 mr-1.5">
+                              [{formatTranscriptTimestamp(seg.timestampSec)}]
+                            </span>
+                            <span>{seg.text}</span>
+                          </div>
+                        ))}
+                        {interimTranscript && (
+                          <div className="text-[#989aa6] italic opacity-75 whitespace-pre-wrap break-words">
+                            {interimTranscript}
+                          </div>
+                        )}
+                      </>
+                    ) : liveTranscript ? (
+                      <div className="whitespace-pre-wrap break-words">{liveTranscript}</div>
+                    ) : (
+                      <div className="text-[#8d90a0] italic">
+                        {speechNotice
+                          ? "Waiting for the first 30s chunk to transcribe…"
+                          : "Listening… start speaking and your words will appear here instantly."}
+                      </div>
+                    )}
+                  </div>
+
+                  {speechNotice && (
+                    <p className="text-[11px] text-amber-200/85 px-1">
+                      {speechNotice}
+                    </p>
+                  )}
                 </div>
               )}
             </div>

@@ -5,6 +5,13 @@
  * immediately after the server confirms upload.
  */
 
+export interface LiveTranscriptSegment {
+  id: string;
+  timestampSec: number;
+  text: string;
+  createdAt: number;
+}
+
 export interface StoredLectureMeta {
   lectureId: string;
   notebookId: string;
@@ -14,6 +21,7 @@ export interface StoredLectureMeta {
   elapsedSec: number;
   consentConfirmed: boolean;
   status: "recording" | "paused" | "interrupted" | "finishing" | "completed";
+  liveTranscriptSegments?: LiveTranscriptSegment[];
   updatedAt: number;
 }
 
@@ -184,6 +192,65 @@ export async function markChunkRetryError(key: string, errorMsg: string): Promis
   } finally {
     db.close();
   }
+}
+
+export async function saveLiveTranscriptSegments(
+  lectureId: string,
+  segments: LiveTranscriptSegment[],
+  elapsedSec?: number
+): Promise<void> {
+  try {
+    const db = await openDb();
+    try {
+      const existing = await txPromise<StoredLectureMeta | undefined>(db, META_STORE, "readonly", (s) =>
+        s.get(lectureId)
+      );
+      if (!existing) return;
+      await txPromise(db, META_STORE, "readwrite", (s) =>
+        s.put({
+          ...existing,
+          ...(typeof elapsedSec === "number" ? { elapsedSec } : {}),
+          liveTranscriptSegments: segments,
+          updatedAt: Date.now(),
+        })
+      );
+    } finally {
+      db.close();
+    }
+  } catch {
+    // ignore offline transcript persistence errors so recording keeps running
+  }
+}
+
+export function formatTranscriptTimestamp(sec: number): string {
+  const total = Math.max(0, Math.floor(sec));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) {
+    return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  }
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+export function formatLiveTranscriptSegments(segments: LiveTranscriptSegment[]): string {
+  return segments
+    .map((seg) => ({ ...seg, text: seg.text.trim() }))
+    .filter((seg) => seg.text.length > 0)
+    .map((seg) => `[${formatTranscriptTimestamp(seg.timestampSec)}] ${seg.text}`)
+    .join("\n");
+}
+
+export async function deleteRecordingSession(lectureId: string): Promise<void> {
+  await clearLectureOfflineData(lectureId);
+}
+
+export async function clearUnfinishedRecordings(): Promise<number> {
+  const unfinished = await listUnfinishedLectures();
+  for (const item of unfinished) {
+    await clearLectureOfflineData(item.lectureId);
+  }
+  return unfinished.length;
 }
 
 export async function clearLectureOfflineData(lectureId: string): Promise<void> {

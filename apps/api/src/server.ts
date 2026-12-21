@@ -11,6 +11,23 @@ import { settingsRoutes } from "./modules/settings/routes.js";
 import { notebookRoutes } from "./modules/notebooks/routes.js";
 import { sourceRoutes } from "./modules/sources/routes.js";
 import { registerIngestionJob } from "./modules/ingestion/pipeline.js";
+import { chatRoutes } from "./modules/chat/routes.js";
+import {
+  studioRoutes,
+  registerCoreStudioJobs,
+  registerMediaGenerator,
+  registerInteractiveHook,
+} from "./modules/studio/routes.js";
+import { MEDIA_STUDIO_TYPES } from "./modules/studio/types.js";
+import {
+  generateMediaArtifact,
+  answerAudioInteractiveQuestion,
+} from "./modules/studio/mediaGenerators.js";
+import { lectureRoutes, registerLectureJobs } from "./modules/lectures/routes.js";
+import { researchRoutes, registerResearchJobs } from "./modules/research/routes.js";
+import { sharingRoutes } from "./modules/sharing/routes.js";
+import { driveRoutes } from "./modules/drive/routes.js";
+import { startCleanupWorker, stopCleanupWorker } from "./modules/privacy/cleanupWorker.js";
 
 export async function buildApp() {
   const app = Fastify({ logger: false });
@@ -43,6 +60,12 @@ export async function buildApp() {
       await v1.register(settingsRoutes);
       await v1.register(notebookRoutes);
       await v1.register(sourceRoutes);
+      await v1.register(chatRoutes);
+      await v1.register(studioRoutes);
+      await v1.register(lectureRoutes);
+      await v1.register(researchRoutes);
+      await v1.register(sharingRoutes);
+      await v1.register(driveRoutes);
 
       // SSE job progress stream
       v1.get("/events/stream", async (req, reply) => {
@@ -97,6 +120,32 @@ export async function buildApp() {
   );
 
   registerIngestionJob();
+  registerCoreStudioJobs();
+  for (const type of MEDIA_STUDIO_TYPES) {
+    registerMediaGenerator(type, (ctx) =>
+      generateMediaArtifact(type, {
+        userId: ctx.userId,
+        notebookId: ctx.notebookId,
+        artifactId: ctx.artifactId,
+        title: ctx.title,
+        sourcesText: ctx.sourcesPrompt,
+        options: ctx.options as unknown as Record<string, unknown>,
+        updateProgress: ctx.updateProgress,
+      })
+    );
+  }
+  registerInteractiveHook("audio", async (params) => {
+    const result = await answerAudioInteractiveQuestion(
+      params.artifactContent,
+      params.sourcesText,
+      params.question,
+      params.userId,
+      params.notebookId
+    );
+    return result as unknown as Record<string, unknown>;
+  });
+  registerLectureJobs();
+  registerResearchJobs();
   return app;
 }
 
@@ -107,6 +156,19 @@ if (isEntrypoint) {
     .then(async (app) => {
       await app.listen({ port: env.PORT, host: env.HOST });
       jobQueue.start(1000);
+      startCleanupWorker();
+      app.addHook("onClose", async () => {
+        stopCleanupWorker();
+        jobQueue.stop();
+      });
+
+      const shutdown = async () => {
+        await app.close().catch(() => {});
+        process.exit(0);
+      };
+      process.once("SIGINT", () => void shutdown());
+      process.once("SIGTERM", () => void shutdown());
+
       logger.info(
         {
           port: env.PORT,

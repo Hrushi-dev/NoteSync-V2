@@ -45,6 +45,11 @@ export default function App() {
     setActiveId(res.notebook.id);
   };
 
+  const handleOpenNewNotebook = async (id: string) => {
+    await loadNotebooks();
+    setActiveId(id);
+  };
+
   const handleDeleteNotebook = async (id: string) => {
     await api(`/notebooks/${id}`, { method: "DELETE" });
     setNotebooks((prev) => prev.filter((n) => n.id !== id));
@@ -97,6 +102,7 @@ export default function App() {
           notebooks={notebooks}
           onCreateNotebook={(t) => void handleCreateNotebook(t)}
           onOpenNotebook={(id) => setActiveId(id)}
+          onOpenNewNotebook={(id) => void handleOpenNewNotebook(id)}
           onDeleteNotebook={(id) => void handleDeleteNotebook(id)}
           onOpenSettings={(tab = "providers") => setSettingsTab(tab)}
           onLogout={() => void handleLogout()}

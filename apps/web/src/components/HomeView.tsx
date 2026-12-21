@@ -20,6 +20,7 @@ interface Props {
   notebooks: NotebookItem[];
   onCreateNotebook: (title?: string) => void;
   onOpenNotebook: (id: string) => void;
+  onOpenNewNotebook?: (id: string) => void;
   onDeleteNotebook: (id: string) => void;
   onOpenSettings: (tab?: "providers" | "local" | "privacy" | "usage") => void;
   onLogout: () => void;
@@ -30,6 +31,7 @@ export function HomeView({
   notebooks,
   onCreateNotebook,
   onOpenNotebook,
+  onOpenNewNotebook,
   onDeleteNotebook,
   onOpenSettings,
   onLogout,
@@ -124,10 +126,16 @@ export function HomeView({
           <div className="mb-6 rounded-2xl bg-emerald-500/10 border border-emerald-400/30 px-4 py-3 text-sm text-emerald-100 flex flex-wrap items-center justify-between gap-3">
             <span>Lecture processed and saved as a new notebook.</span>
             <button
-              onClick={() => window.location.reload()}
+              onClick={() => {
+                if (onOpenNewNotebook) {
+                  onOpenNewNotebook(createdLectureId);
+                } else {
+                  window.location.reload();
+                }
+              }}
               className="px-3 py-1 rounded-full bg-emerald-400 text-[#131316] text-xs font-semibold cursor-pointer"
             >
-              Refresh to open
+              {onOpenNewNotebook ? "Open notebook" : "Refresh to open"}
             </button>
           </div>
         )}

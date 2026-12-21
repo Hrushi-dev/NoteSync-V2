@@ -64,6 +64,17 @@ export interface RagAnswerResult {
   estimatedCostUsd: number;
 }
 
+export function estimateChatSeconds(sourceWords: number, provider?: string): number {
+  const words = Math.max(0, Number.isFinite(sourceWords) ? sourceWords : 0);
+  const p = (provider ?? "").toLowerCase();
+  let base = 6;
+  if (p.includes("ollama") || p.includes("local")) base = 18;
+  else if (p.includes("openrouter") || p.includes("openai_compatible")) base = 10;
+  else if (p.includes("gemini")) base = 6;
+  const contextAddon = Math.min(30, Math.round(words / 2_500));
+  return Math.max(4, Math.min(60, base + contextAddon));
+}
+
 const STOP_WORDS = new Set([
   "a", "an", "and", "are", "as", "at", "be", "but", "by", "can", "do", "does",
   "for", "from", "had", "has", "have", "how", "i", "in", "is", "it", "its",
@@ -650,6 +661,7 @@ export async function runRagChat(params: {
   history?: Array<{ role: string; content: string | null }>;
   maxFullContextTokens?: number;
   topK?: number;
+  onStatus?: (status: { stage: "searching" | "generating"; etaSeconds: number }) => void;
 }): Promise<RagAnswerResult> {
   const retrieval = await retrieveContext({
     userId: params.userId,
@@ -685,6 +697,14 @@ export async function runRagChat(params: {
     snippets: retrieval.snippets,
     chatConfig,
     history: params.history,
+  });
+
+  // Approximate word count from the exact context tokens sent to the model (~0.75 words/token)
+  const contextTokens = retrieval.snippets.reduce((sum, s) => sum + s.tokenCount, 0);
+  const contextWords = Math.round(contextTokens * 0.75);
+  params.onStatus?.({
+    stage: "generating",
+    etaSeconds: estimateChatSeconds(contextWords),
   });
 
   const gen = await generateText({

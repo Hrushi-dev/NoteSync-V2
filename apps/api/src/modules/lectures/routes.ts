@@ -81,6 +81,7 @@ const FinishLectureSchema = z
     title: z.string().trim().min(1).max(120).optional(),
     autoPackages: z.array(z.string()).optional(),
     durationSec: z.number().finite().min(0).max(86_400).optional(),
+    liveTranscript: z.string().max(2_000_000).optional(),
   })
   .optional();
 
@@ -868,6 +869,31 @@ export async function lectureRoutes(app: FastifyInstance) {
       }))
     );
 
+    // Fallback to browser live Web Speech API transcript when server chunks haven't produced text yet
+    const sanitizedLiveTranscript =
+      !stitched.text.trim() && body.liveTranscript?.trim() ? sanitizeText(body.liveTranscript) : "";
+    const usedLiveTranscriptFallback = sanitizedLiveTranscript.length > 0;
+
+    const finalTranscriptText = usedLiveTranscriptFallback ? sanitizedLiveTranscript : stitched.text;
+    const finalPlainText = usedLiveTranscriptFallback
+      ? sanitizedLiveTranscript.replace(/^\[\d{1,2}:\d{2}(?::\d{2})?\]\s*/gm, "").trim()
+      : stitched.plainText;
+    const finalWordCount = usedLiveTranscriptFallback ? countWords(finalPlainText) : stitched.wordCount;
+    const finalSegments = usedLiveTranscriptFallback
+      ? sanitizedLiveTranscript
+          .split("\n")
+          .map((line) => line.trim())
+          .filter(Boolean)
+          .map((line) => {
+            const match = /^\[(\d{1,2}:\d{2}(?::\d{2})?)\]\s*(.*)$/.exec(line);
+            const timestampLabel = match ? `[${match[1]}]` : "[00:00]";
+            const timestampSec = match ? parseTimestampToSeconds(match[1]) ?? 0 : 0;
+            const text = (match ? match[2] : line).trim();
+            return { timestampLabel, timestampSec, speaker: null as string | null, text };
+          })
+          .filter((seg) => seg.text.length > 0)
+      : stitched.segments;
+
     const chunkDurationMax = lecture.chunks.reduce(
       (max, c) => Math.max(max, c.startOffsetSec + c.durationSec),
       0
@@ -889,10 +915,10 @@ export async function lectureRoutes(app: FastifyInstance) {
           data: {
             title: transcriptTitle,
             status: "ready",
-            extractedText: stitched.text,
-            wordCount: stitched.wordCount,
+            extractedText: finalTranscriptText,
+            wordCount: finalWordCount,
             durationSec,
-            summary: stitched.plainText.slice(0, 280) || "Lecture transcript saved.",
+            summary: finalPlainText.slice(0, 280) || "Lecture transcript saved.",
             topicsJson: JSON.stringify(stitched.languages),
             error: null,
           },
@@ -904,16 +930,16 @@ export async function lectureRoutes(app: FastifyInstance) {
             title: transcriptTitle,
             selected: true,
             status: "ready",
-            extractedText: stitched.text,
-            wordCount: stitched.wordCount,
+            extractedText: finalTranscriptText,
+            wordCount: finalWordCount,
             durationSec,
-            summary: stitched.plainText.slice(0, 280) || "Lecture transcript saved.",
+            summary: finalPlainText.slice(0, 280) || "Lecture transcript saved.",
             topicsJson: JSON.stringify(stitched.languages),
           },
         });
 
-    if (stitched.text.trim()) {
-      await rechunkSourceWithTimestamps(transcriptSource.id, lecture.notebookId, stitched.text);
+    if (finalTranscriptText.trim()) {
+      await rechunkSourceWithTimestamps(transcriptSource.id, lecture.notebookId, finalTranscriptText);
     }
 
     const boardSources = await prisma.source.findMany({
@@ -926,9 +952,9 @@ export async function lectureRoutes(app: FastifyInstance) {
       notebookId: lecture.notebookId,
       transcriptSourceId: transcriptSource.id,
       transcriptTitle,
-      transcriptText: stitched.text,
+      transcriptText: finalTranscriptText,
       boardSources,
-      segments: stitched.segments,
+      segments: finalSegments,
     });
 
     const queuedArtifacts: Array<{ id: string; type: string; subtype: string | null; title: string; jobId: string }> = [];
@@ -988,7 +1014,8 @@ export async function lectureRoutes(app: FastifyInstance) {
       {
         lectureSessionId: lecture.id,
         notebookId: lecture.notebookId,
-        wordCount: stitched.wordCount,
+        wordCount: finalWordCount,
+        usedLiveTranscriptFallback,
         boardPhotoCount: boardSources.length,
         queuedArtifactsCount: queuedArtifacts.length,
       },

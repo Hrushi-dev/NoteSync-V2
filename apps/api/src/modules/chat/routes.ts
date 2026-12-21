@@ -3,7 +3,7 @@ import { z } from "zod";
 import { prisma } from "../../lib/db.js";
 import { logger } from "../../lib/logger.js";
 import { requireUser } from "../auth/routes.js";
-import { chunkForStreaming, runRagChat, type Citation } from "./rag.js";
+import { chunkForStreaming, estimateChatSeconds, runRagChat, type Citation } from "./rag.js";
 
 const ChatStreamSchema = z.object({
   message: z.string().trim().min(1, "Message is required").max(8000),
@@ -47,12 +47,27 @@ function formatMessage(row: {
 }
 
 function writeSse(
-  res: { write: (chunk: string) => unknown; writableEnded?: boolean },
+  res: { write: (chunk: string) => unknown; writableEnded?: boolean; destroyed?: boolean },
   event: string,
   data: unknown
 ) {
-  if (res.writableEnded) return;
+  if (res.writableEnded || res.destroyed) return;
   res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+}
+
+async function getNotebookWordCount(notebookId: string): Promise<number> {
+  try {
+    if (typeof prisma.source?.aggregate === "function") {
+      const agg = await prisma.source.aggregate({
+        where: { notebookId, selected: true, status: { not: "purged" }, purgedAt: null },
+        _sum: { wordCount: true },
+      });
+      return agg._sum?.wordCount ?? 0;
+    }
+  } catch {
+    // Default to 0 when aggregate is unavailable
+  }
+  return 0;
 }
 
 function deriveNoteTitle(content: string): string {
@@ -119,13 +134,16 @@ export async function chatRoutes(app: FastifyInstance) {
 
     const userQuestion = parsed.data.message;
 
-    // Fetch recent history prior to saving the new user turn
-    const recentHistory = await prisma.chatMessage.findMany({
-      where: { notebookId },
-      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-      take: 8,
-      select: { role: true, content: true },
-    });
+    // Fetch recent history and selected word count in parallel prior to opening the stream
+    const [recentHistory, sourceWords] = await Promise.all([
+      prisma.chatMessage.findMany({
+        where: { notebookId },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        take: 8,
+        select: { role: true, content: true },
+      }),
+      getNotebookWordCount(notebookId),
+    ]);
     recentHistory.reverse();
 
     // Persist the user message first
@@ -144,6 +162,12 @@ export async function chatRoutes(app: FastifyInstance) {
       Connection: "keep-alive",
       "X-Accel-Buffering": "no",
     });
+    reply.raw.flushHeaders?.();
+
+    writeSse(reply.raw, "status", {
+      stage: "searching",
+      etaSeconds: estimateChatSeconds(sourceWords),
+    });
 
     try {
       const result = await runRagChat({
@@ -152,6 +176,9 @@ export async function chatRoutes(app: FastifyInstance) {
         query: userQuestion,
         chatConfigJson: notebook.chatConfigJson,
         history: recentHistory,
+        onStatus: (status) => {
+          writeSse(reply.raw, "status", status);
+        },
       });
 
       const deltas = chunkForStreaming(result.answer);

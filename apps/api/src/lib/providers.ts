@@ -38,6 +38,79 @@ interface ResolvedRoute {
   apiKey?: string;
 }
 
+const TEXT_REQUEST_TIMEOUT_MS = 45_000;
+const EMBED_REQUEST_TIMEOUT_MS = 20_000;
+const TEST_REQUEST_TIMEOUT_MS = 20_000;
+
+export function getEstimatedChatSeconds(sourceWords: number, provider?: string): number {
+  const words = Math.max(0, Number.isFinite(sourceWords) ? sourceWords : 0);
+  const p = (provider ?? "").toLowerCase();
+  let base = 6;
+  if (p.includes("ollama") || p.includes("local")) base = 18;
+  else if (p.includes("openrouter") || p.includes("openai_compatible")) base = 10;
+  else if (p.includes("gemini")) base = 6;
+  const contextAddon = Math.min(30, Math.round(words / 2_500));
+  return Math.max(4, Math.min(60, base + contextAddon));
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`${label} timed out after ${Math.round(timeoutMs / 1000)}s`);
+      err.name = "TimeoutError";
+      reject(err);
+    }, timeoutMs);
+    timer.unref?.();
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+function isNonRetryableError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const rec = err as { name?: string; message?: string; status?: number; statusCode?: number; code?: string | number };
+  if (rec.name === "TimeoutError" || rec.name === "AbortError") return true;
+
+  const numericStatus = Number(rec.status ?? rec.statusCode ?? rec.code);
+  if (Number.isInteger(numericStatus) && [400, 401, 403, 404].includes(numericStatus)) {
+    return true;
+  }
+
+  const msg = String(rec.message ?? "");
+  return /\b(400|401|403|404)\b|INVALID_ARGUMENT|NOT_FOUND|API_KEY_INVALID|PERMISSION_DENIED|UNAUTHENTICATED|FAILED_PRECONDITION|BAD_REQUEST/i.test(
+    msg
+  );
+}
+
+function extractInteractionText(interaction: unknown): string {
+  if (!interaction || typeof interaction !== "object") return "";
+  const rec = interaction as {
+    output_text?: unknown;
+    outputs?: Array<{ type?: string; text?: string }>;
+    steps?: Array<{ content?: Array<{ type?: string; text?: string }> }>;
+  };
+  if (typeof rec.output_text === "string" && rec.output_text.length > 0) {
+    return rec.output_text;
+  }
+  const parts: string[] = [];
+  if (Array.isArray(rec.outputs)) {
+    for (const out of rec.outputs) {
+      if (typeof out?.text === "string" && out.text.length > 0) parts.push(out.text);
+    }
+  }
+  if (parts.length === 0 && Array.isArray(rec.steps)) {
+    for (const step of rec.steps) {
+      if (!Array.isArray(step?.content)) continue;
+      for (const block of step.content) {
+        if (typeof block?.text === "string" && block.text.length > 0) parts.push(block.text);
+      }
+    }
+  }
+  return parts.join("");
+}
+
 function estimateCostUsd(model: string, inputTokens: number, outputTokens: number): number {
   const m = model.toLowerCase();
   if (m.includes("ollama") || m.includes("local") || m.includes(":")) return 0;
@@ -64,8 +137,12 @@ async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
       return await fn();
     } catch (err: unknown) {
       lastErr = err;
+      if (isNonRetryableError(err)) break;
       const msg = (err as Error)?.message ?? "";
-      const isRetryable = /429|rate|timeout|503|502|500|ECONNRESET|temporar/i.test(msg);
+      const isRetryable =
+        /\b(429|500|502|503|504|ECONNRESET|ETIMEDOUT|EAI_AGAIN)\b|\brate[\s_-]?limit\b|\btemporar(?:y|ily)\b|\boverloaded\b|\bunavailable\b|\bnetwork\b/i.test(
+          msg
+        );
       if (!isRetryable || attempt === maxAttempts) break;
       const backoffMs = Math.min(8000, 500 * 2 ** (attempt - 1));
       await new Promise((r) => setTimeout(r, backoffMs));
@@ -187,6 +264,7 @@ async function callOpenAICompatible(
     method: "POST",
     headers,
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(TEXT_REQUEST_TIMEOUT_MS),
   });
 
   if (!res.ok) {
@@ -213,16 +291,29 @@ async function callOpenAICompatible(
 }
 
 async function callGemini(route: ResolvedRoute, opts: GenerateTextOptions): Promise<GenerateTextResult> {
-  const ai = new GoogleGenAI({ apiKey: route.apiKey });
-  const interaction = await ai.interactions.create({
-    model: route.model,
-    input: opts.prompt,
-    ...(opts.systemInstruction ? { system_instruction: opts.systemInstruction } : {}),
-    // Zero-retention alignment: opt out of server-side interaction storage
-    store: false,
+  const ai = new GoogleGenAI({
+    apiKey: route.apiKey,
+    httpOptions: { timeout: TEXT_REQUEST_TIMEOUT_MS },
   });
+  const interaction = await withTimeout(
+    ai.interactions.create(
+      {
+        model: route.model,
+        input: opts.prompt,
+        ...(opts.systemInstruction ? { system_instruction: opts.systemInstruction } : {}),
+        // Zero-retention alignment: opt out of server-side interaction storage
+        store: false,
+      },
+      {
+        timeout_ms: TEXT_REQUEST_TIMEOUT_MS,
+        retries: { strategy: "none" },
+      }
+    ),
+    TEXT_REQUEST_TIMEOUT_MS,
+    `Gemini (${route.model})`
+  );
 
-  const text = interaction.output_text ?? "";
+  const text = extractInteractionText(interaction);
   const usage = (interaction as { usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number } })
     .usage;
   const inputTokens = usage?.input_tokens ?? Math.ceil(opts.prompt.length / 4);
@@ -292,12 +383,24 @@ export async function embedTexts(
 
   try {
     if (route.provider === "gemini" || route.provider === "server_gemini") {
-      const ai = new GoogleGenAI({ apiKey: route.apiKey });
-      const res = await withRetry(() =>
-        ai.models.embedContent({
-          model: route.model,
-          contents: texts,
-        })
+      const ai = new GoogleGenAI({
+        apiKey: route.apiKey,
+        httpOptions: { timeout: EMBED_REQUEST_TIMEOUT_MS },
+      });
+      const res = await withRetry(
+        () =>
+          withTimeout(
+            ai.models.embedContent({
+              model: route.model,
+              contents: texts,
+              config: {
+                abortSignal: AbortSignal.timeout(EMBED_REQUEST_TIMEOUT_MS),
+              },
+            }),
+            EMBED_REQUEST_TIMEOUT_MS,
+            `Gemini embed (${route.model})`
+          ),
+        2
       );
       const vectors = (res.embeddings ?? []).map((e) => e.values ?? []);
       await prisma.usageRecord
@@ -324,12 +427,15 @@ export async function embedTexts(
         : `${rawBase}/embeddings`;
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (route.apiKey) headers.Authorization = `Bearer ${route.apiKey}`;
-    const res = await withRetry(() =>
-      fetch(endpoint, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ model: route.model, input: texts }),
-      })
+    const res = await withRetry(
+      () =>
+        fetch(endpoint, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ model: route.model, input: texts }),
+          signal: AbortSignal.timeout(EMBED_REQUEST_TIMEOUT_MS),
+        }),
+      2
     );
     if (!res.ok) throw new Error(`Embedding HTTP ${res.status}`);
     const data = (await res.json()) as { data?: Array<{ embedding?: number[] }> };
@@ -351,22 +457,36 @@ export async function testProviderConnection(params: {
   try {
     if (params.provider === "gemini") {
       if (!params.apiKey) return { ok: false, message: "Gemini API key is required", latencyMs: 0 };
-      const ai = new GoogleGenAI({ apiKey: params.apiKey });
-      const res = await ai.interactions.create({
-        model: params.model || env.CHAT_MODEL,
-        input: "Reply with the single word OK.",
-        store: false,
+      const model = params.model || env.CHAT_MODEL;
+      const ai = new GoogleGenAI({
+        apiKey: params.apiKey,
+        httpOptions: { timeout: TEST_REQUEST_TIMEOUT_MS },
       });
+      const res = await withTimeout(
+        ai.interactions.create(
+          {
+            model,
+            input: "Reply with the single word OK.",
+            store: false,
+          },
+          {
+            timeout_ms: TEST_REQUEST_TIMEOUT_MS,
+            retries: { strategy: "none" },
+          }
+        ),
+        TEST_REQUEST_TIMEOUT_MS,
+        `Gemini (${model})`
+      );
       return {
-        ok: Boolean(res.output_text),
-        message: `Connected to Gemini (${params.model || env.CHAT_MODEL})`,
+        ok: Boolean(extractInteractionText(res)),
+        message: `Connected to Gemini (${model})`,
         latencyMs: Date.now() - start,
       };
     }
 
     if (params.provider === "ollama") {
       const clean = (params.baseUrl || env.LOCAL_OLLAMA_URL).replace(/\/+$/, "").replace(/\/v1$/, "");
-      const res = await fetch(`${clean}/api/tags`);
+      const res = await fetch(`${clean}/api/tags`, { signal: AbortSignal.timeout(15_000) });
       if (!res.ok) throw new Error(`Ollama responded with HTTP ${res.status}`);
       const data = (await res.json()) as { models?: Array<{ name?: string }> };
       const models = (data.models ?? []).map((m) => m.name).filter((n): n is string => Boolean(n));
@@ -385,7 +505,7 @@ export async function testProviderConnection(params: {
     if (!base) return { ok: false, message: "Base URL is required", latencyMs: 0 };
     const headers: Record<string, string> = {};
     if (params.apiKey) headers.Authorization = `Bearer ${params.apiKey}`;
-    const res = await fetch(`${base}/models`, { headers });
+    const res = await fetch(`${base}/models`, { headers, signal: AbortSignal.timeout(15_000) });
     if (!res.ok) throw new Error(`Endpoint returned HTTP ${res.status}`);
     const data = (await res.json()) as { data?: Array<{ id?: string }> };
     const models = (data.data ?? []).slice(0, 20).map((m) => m.id).filter((n): n is string => Boolean(n));

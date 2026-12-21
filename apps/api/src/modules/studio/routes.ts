@@ -53,6 +53,43 @@ export function clearInteractiveHooks(): void {
   interactiveHooks.clear();
 }
 
+// ── Duration Estimates ─────────────────────────────────────────
+
+const BASE_STUDIO_SECONDS: Record<string, number> = {
+  mind_map: 25,
+  flashcards: 20,
+  quiz: 25,
+  report: 35,
+  slides: 45,
+  infographic: 40,
+  site: 35,
+  comic: 70,
+  audio: 90,
+  video: 180,
+};
+
+export function estimateStudioSeconds(type: string, wordCount = 0): number {
+  const base = BASE_STUDIO_SECONDS[type] ?? 30;
+  const words = Math.max(0, Number.isFinite(wordCount) ? wordCount : 0);
+  const scale = 1 + Math.min(0.6, Math.max(0, words - 5_000) / 100_000);
+  return Math.round(base * scale);
+}
+
+async function getNotebookSelectedWordCount(notebookId: string): Promise<number> {
+  try {
+    if (typeof prisma.source?.aggregate === "function") {
+      const agg = await prisma.source.aggregate({
+        where: { notebookId, selected: true, status: { not: "purged" }, purgedAt: null },
+        _sum: { wordCount: true },
+      });
+      return agg._sum?.wordCount ?? 0;
+    }
+  } catch {
+    // Gracefully default to 0 if aggregate fails
+  }
+  return 0;
+}
+
 // ── Serialization Helpers ──────────────────────────────────────
 
 function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
@@ -81,7 +118,8 @@ function serializeArtifact(
     updatedAt: Date;
     purgedAt: Date | null;
   },
-  includeContent: boolean
+  includeContent: boolean,
+  wordCount = 0
 ) {
   const isPurged = row.status === "purged" || row.purgedAt !== null;
   const blobKeys = isPurged ? [] : safeJsonParse<string[]>(row.blobKeysJson, []);
@@ -99,6 +137,7 @@ function serializeArtifact(
     ...(includeContent ? { content } : {}),
     hasBlobs: blobKeys.length > 0,
     availableFormats: isPurged || row.status !== "ready" ? [] : defaultFormatsForType(row.type),
+    estimatedSeconds: estimateStudioSeconds(row.type, wordCount),
     driveFileIds: safeJsonParse<string[] | null>(row.driveFileIdsJson, null),
     error: row.error,
     createdAt: row.createdAt,
@@ -262,13 +301,16 @@ export async function studioRoutes(app: FastifyInstance): Promise<void> {
     const nb = await prisma.notebook.findFirst({ where: { id: notebookId, ownerId: user.id } });
     if (!nb) return reply.code(404).send({ error: "Notebook not found" });
 
-    const rows = await prisma.studioArtifact.findMany({
-      where: { notebookId, status: { not: "purged" }, purgedAt: null },
-      orderBy: { createdAt: "desc" },
-    });
+    const [rows, wordCount] = await Promise.all([
+      prisma.studioArtifact.findMany({
+        where: { notebookId, status: { not: "purged" }, purgedAt: null },
+        orderBy: { createdAt: "desc" },
+      }),
+      getNotebookSelectedWordCount(notebookId),
+    ]);
 
     return {
-      artifacts: rows.map((row) => serializeArtifact(row, false)),
+      artifacts: rows.map((row) => serializeArtifact(row, false, wordCount)),
     };
   });
 
@@ -280,7 +322,8 @@ export async function studioRoutes(app: FastifyInstance): Promise<void> {
       where: { id: artifactId, notebook: { ownerId: user.id } },
     });
     if (!row) return reply.code(404).send({ error: "Studio artifact not found" });
-    return { artifact: serializeArtifact(row, true) };
+    const wordCount = await getNotebookSelectedWordCount(row.notebookId);
+    return { artifact: serializeArtifact(row, true, wordCount) };
   });
 
   app.patch("/studio/:artifactId", async (req, reply) => {
@@ -358,15 +401,18 @@ export async function studioRoutes(app: FastifyInstance): Promise<void> {
       },
     });
 
-    const job = await jobQueue.enqueue({
-      userId: user.id,
-      notebookId,
-      type: "studio.generate",
-      payload: { artifactId: artifact.id },
-    });
+    const [job, wordCount] = await Promise.all([
+      jobQueue.enqueue({
+        userId: user.id,
+        notebookId,
+        type: "studio.generate",
+        payload: { artifactId: artifact.id },
+      }),
+      getNotebookSelectedWordCount(notebookId),
+    ]);
 
     return reply.code(201).send({
-      artifact: serializeArtifact(artifact, false),
+      artifact: serializeArtifact(artifact, false, wordCount),
       job: { id: job.id, type: job.type, status: job.status, progress: job.progress, stage: job.stage },
     });
   });
@@ -406,15 +452,18 @@ export async function studioRoutes(app: FastifyInstance): Promise<void> {
       },
     });
 
-    const job = await jobQueue.enqueue({
-      userId: user.id,
-      notebookId: existing.notebookId,
-      type: "studio.generate",
-      payload: { artifactId: existing.id },
-    });
+    const [job, wordCount] = await Promise.all([
+      jobQueue.enqueue({
+        userId: user.id,
+        notebookId: existing.notebookId,
+        type: "studio.generate",
+        payload: { artifactId: existing.id },
+      }),
+      getNotebookSelectedWordCount(existing.notebookId),
+    ]);
 
     return {
-      artifact: serializeArtifact(updated, false),
+      artifact: serializeArtifact(updated, false, wordCount),
       job: { id: job.id, type: job.type, status: job.status, progress: job.progress, stage: job.stage },
     };
   });

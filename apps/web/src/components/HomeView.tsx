@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Plus,
   Search,
@@ -9,8 +9,11 @@ import {
   Trash2,
   BookOpen,
   ShieldCheck,
+  AlertTriangle,
 } from "lucide-react";
 import type { NotebookItem, User } from "../lib/api";
+import { listUnfinishedLectures } from "../lib/offlineRecorder";
+import { LectureRecorderModal } from "./lecture/LectureRecorderModal";
 
 interface Props {
   user: User;
@@ -32,7 +35,13 @@ export function HomeView({
   onLogout,
 }: Props) {
   const [query, setQuery] = useState("");
-  const [lectureNotice, setLectureNotice] = useState(false);
+  const [showLectureModal, setShowLectureModal] = useState(false);
+  const [unfinishedCount, setUnfinishedCount] = useState(0);
+  const [createdLectureId, setCreatedLectureId] = useState<string | null>(null);
+
+  useEffect(() => {
+    void listUnfinishedLectures().then((items) => setUnfinishedCount(items.length));
+  }, [showLectureModal]);
 
   const filtered = notebooks.filter((n) =>
     n.title.toLowerCase().includes(query.trim().toLowerCase())
@@ -54,7 +63,7 @@ export function HomeView({
             className="flex items-center gap-2 rounded-full bg-[#1f2027] hover:bg-[#2a2b34] border border-white/10 px-3.5 py-1.5 text-xs font-medium transition cursor-pointer"
           >
             <Settings className="w-3.5 h-3.5" />
-            Settings & AI Keys
+            <span className="hidden sm:inline">Settings & AI Keys</span>
           </button>
           <div className="h-8 w-8 rounded-full bg-indigo-500/20 border border-indigo-400/30 flex items-center justify-center text-xs font-semibold text-indigo-300" title={user.email}>
             {user.name.slice(0, 1).toUpperCase()}
@@ -62,6 +71,7 @@ export function HomeView({
           <button
             onClick={onLogout}
             title="Sign out"
+            aria-label="Sign out"
             className="p-2 rounded-full hover:bg-white/5 text-[#989aa6] hover:text-white transition cursor-pointer"
           >
             <LogOut className="w-4 h-4" />
@@ -79,7 +89,7 @@ export function HomeView({
           </div>
           <div className="flex items-center gap-2.5 flex-wrap">
             <button
-              onClick={() => setLectureNotice(true)}
+              onClick={() => setShowLectureModal(true)}
               className="flex items-center gap-2 rounded-full bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-200 px-4 py-2 text-sm font-medium transition cursor-pointer"
             >
               <Mic className="w-4 h-4" />
@@ -95,13 +105,29 @@ export function HomeView({
           </div>
         </div>
 
-        {lectureNotice && (
-          <div className="mb-6 rounded-2xl bg-rose-500/10 border border-rose-500/25 px-4 py-3 text-sm text-rose-200 flex items-center justify-between gap-4">
-            <span>
-              <strong>Lecture Mode</strong> (3+ hour chunked recording, offline IndexedDB buffer, live STT & auto Drive export) is scheduled for <strong>Milestone 8</strong>. Create a regular notebook now to test ingestion, BYOK, and Local GPU mode.
+        {unfinishedCount > 0 && (
+          <div className="mb-6 rounded-2xl bg-amber-500/10 border border-amber-400/30 px-4 py-3 text-sm text-amber-100 flex flex-wrap items-center justify-between gap-3">
+            <span className="inline-flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0" />
+              You have {unfinishedCount} unfinished lecture recording{unfinishedCount === 1 ? "" : "s"} saved offline.
             </span>
-            <button onClick={() => setLectureNotice(false)} className="text-xs underline shrink-0 cursor-pointer">
-              Dismiss
+            <button
+              onClick={() => setShowLectureModal(true)}
+              className="px-3 py-1 rounded-full bg-amber-400 text-[#131316] text-xs font-semibold cursor-pointer"
+            >
+              Resume or recover
+            </button>
+          </div>
+        )}
+
+        {createdLectureId && (
+          <div className="mb-6 rounded-2xl bg-emerald-500/10 border border-emerald-400/30 px-4 py-3 text-sm text-emerald-100 flex flex-wrap items-center justify-between gap-3">
+            <span>Lecture processed and saved as a new notebook.</span>
+            <button
+              onClick={() => window.location.reload()}
+              className="px-3 py-1 rounded-full bg-emerald-400 text-[#131316] text-xs font-semibold cursor-pointer"
+            >
+              Refresh to open
             </button>
           </div>
         )}
@@ -113,6 +139,7 @@ export function HomeView({
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Search notebooks…"
+            aria-label="Search notebooks"
             className="w-full rounded-full bg-[#1b1c20] border border-white/10 pl-10 pr-4 py-2 text-sm text-white focus:outline-none focus:border-indigo-400"
           />
         </div>
@@ -138,11 +165,19 @@ export function HomeView({
               <div
                 key={nb.id}
                 onClick={() => onOpenNotebook(nb.id)}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onOpenNotebook(nb.id);
+                  }
+                }}
                 className="group rounded-2xl bg-[#1b1c20] hover:bg-[#22232a] border border-white/8 hover:border-indigo-400/40 p-5 cursor-pointer transition flex flex-col justify-between min-h-[156px]"
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="h-9 w-9 rounded-xl bg-indigo-500/15 text-indigo-300 flex items-center justify-center shrink-0">
-                    <BookOpen className="w-4 h-4" />
+                    {nb.type === "lecture" ? <Mic className="w-4 h-4 text-rose-300" /> : <BookOpen className="w-4 h-4" />}
                   </div>
                   <button
                     onClick={(e) => {
@@ -150,7 +185,8 @@ export function HomeView({
                       if (confirm(`Delete "${nb.title}"?`)) onDeleteNotebook(nb.id);
                     }}
                     title="Delete notebook"
-                    className="opacity-0 group-hover:opacity-100 p-1.5 rounded-lg hover:bg-red-500/15 text-[#989aa6] hover:text-red-300 transition cursor-pointer"
+                    aria-label={`Delete ${nb.title}`}
+                    className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1.5 rounded-lg hover:bg-red-500/15 text-[#989aa6] hover:text-red-300 transition cursor-pointer"
                   >
                     <Trash2 className="w-4 h-4" />
                   </button>
@@ -174,6 +210,15 @@ export function HomeView({
           </div>
         )}
       </main>
+
+      {showLectureModal && (
+        <LectureRecorderModal
+          onClose={() => setShowLectureModal(false)}
+          onFinished={({ notebookId }) => {
+            setCreatedLectureId(notebookId);
+          }}
+        />
+      )}
     </div>
   );
 }

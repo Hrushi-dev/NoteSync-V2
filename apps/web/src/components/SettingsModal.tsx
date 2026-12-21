@@ -19,6 +19,7 @@ import type {
   TaskRoutingMap,
 } from "@notesync/shared";
 import { api } from "../lib/api";
+import { DriveConnectionCard } from "./drive/DriveExportBar";
 
 interface Props {
   initialTab?: "providers" | "local" | "privacy" | "usage";
@@ -534,6 +535,8 @@ export function SettingsModal({ initialTab = "providers", onClose }: Props) {
 
           {tab === "privacy" && (
             <div className="space-y-5">
+              <DriveConnectionCard />
+
               <div className="rounded-2xl bg-[#131316] border border-white/8 p-5 space-y-4">
                 <h3 className="text-sm font-semibold text-white">Retention Policy</h3>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">

@@ -10,6 +10,8 @@ import {
   Download,
   RefreshCw,
   Trash2,
+  Check,
+  Sparkles,
 } from "lucide-react";
 import type {
   HardwareProfile,
@@ -92,6 +94,8 @@ export function SettingsModal({ initialTab = "providers", onClose }: Props) {
   const [hardware, setHardware] = useState<HardwareProfile | null>(null);
   const [hwLoading, setHwLoading] = useState(false);
   const [pullProgress, setPullProgress] = useState<Record<string, string>>({});
+  const [localModelBusy, setLocalModelBusy] = useState<string | null>(null);
+  const [localModelNotice, setLocalModelNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   const [retentionMode, setRetentionMode] = useState<"zero" | "days">("zero");
   const [retentionDays, setRetentionDays] = useState(7);
@@ -197,15 +201,98 @@ export function SettingsModal({ initialTab = "providers", onClose }: Props) {
     await loadProviders();
   };
 
-  const saveTaskRoute = async (task: TaskRouteKey, provider: string) => {
+  const saveTaskRoute = async (task: TaskRouteKey, provider: string, model?: string) => {
     const next: TaskRoutingMap = { ...taskRoutes };
     if (!provider) {
       delete next[task];
     } else {
-      next[task] = { provider: provider as ProviderType | "server_gemini" };
+      next[task] = {
+        provider: provider as ProviderType | "server_gemini",
+        ...(model ? { model } : {}),
+      };
     }
     setTaskRoutes(next);
     await api("/providers/routing", { method: "PATCH", body: JSON.stringify(next) });
+  };
+
+  const ollamaConfig = providers.find((p) => p.provider === "ollama");
+  const activeOllamaModel = ollamaConfig?.enabled ? ollamaConfig.defaultChatModel ?? null : null;
+
+  const findInstalledMatch = (recId: string): string | undefined => {
+    if (!hardware) return undefined;
+    return hardware.installedLocalModels.find(
+      (im) => im === recId || im.startsWith(`${recId}:`) || im.startsWith(`${recId}-`)
+    );
+  };
+
+  const parseModelTag = (modelName: string): string | null => {
+    const idx = modelName.indexOf(":");
+    if (idx === -1) return null;
+    const tag = modelName.slice(idx + 1).trim();
+    return tag || null;
+  };
+
+  const selectLocalModel = async (modelName: string) => {
+    if (!hardware) return;
+    setLocalModelBusy(modelName);
+    setLocalModelNotice(null);
+    try {
+      await api("/providers/ollama", {
+        method: "PUT",
+        body: JSON.stringify({
+          defaultChatModel: modelName,
+          baseUrl: hardware.ollamaUrl,
+          enabled: true,
+        }),
+      });
+      await loadProviders();
+      setLocalModelNotice({ ok: true, text: `Active local model set to ${modelName}` });
+    } catch (err) {
+      setLocalModelNotice({ ok: false, text: (err as Error).message });
+    } finally {
+      setLocalModelBusy(null);
+    }
+  };
+
+  const routeLocalModelTasks = async (modelName: string, tasks: TaskRouteKey[], label: string) => {
+    if (!hardware) return;
+    setLocalModelBusy(`${modelName}:${label}`);
+    setLocalModelNotice(null);
+    try {
+      if (!ollamaConfig?.enabled || !ollamaConfig.defaultChatModel) {
+        await api("/providers/ollama", {
+          method: "PUT",
+          body: JSON.stringify({
+            defaultChatModel: modelName,
+            baseUrl: hardware.ollamaUrl,
+            enabled: true,
+          }),
+        });
+      }
+      const next: TaskRoutingMap = { ...taskRoutes };
+      for (const task of tasks) {
+        next[task] = { provider: "ollama", model: modelName };
+      }
+      await api("/providers/routing", { method: "PATCH", body: JSON.stringify(next) });
+      setTaskRoutes(next);
+      await loadProviders();
+      setLocalModelNotice({ ok: true, text: `Routed ${label} to ${modelName}` });
+    } catch (err) {
+      setLocalModelNotice({ ok: false, text: (err as Error).message });
+    } finally {
+      setLocalModelBusy(null);
+    }
+  };
+
+  const tasksRoutedToModel = (modelName: string): TaskRouteKey[] => {
+    const out: TaskRouteKey[] = [];
+    for (const { key } of TASK_ROUTES) {
+      const r = taskRoutes[key];
+      if (r?.provider === "ollama" && (r.model === modelName || (!r.model && activeOllamaModel === modelName))) {
+        out.push(key);
+      }
+    }
+    return out;
   };
 
   const pullLocalModel = async (modelId: string) => {
@@ -487,25 +574,248 @@ export function SettingsModal({ initialTab = "providers", onClose }: Props) {
 
               {hardware && (
                 <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <h3 className="text-sm font-semibold text-white">Installed on Your PC (Ready to Use)</h3>
+                      <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 font-medium">
+                        {hardware.installedLocalModels.length} ready
+                      </span>
+                    </div>
+                    {activeOllamaModel && (
+                      <span className="text-[11px] text-[#989aa6]">
+                        Default local: <code className="text-emerald-300">{activeOllamaModel}</code>
+                      </span>
+                    )}
+                  </div>
+
+                  {localModelNotice && (
+                    <div
+                      className={`rounded-xl border px-3 py-2 text-xs flex items-center gap-2 ${
+                        localModelNotice.ok
+                          ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-200"
+                          : "bg-red-500/10 border-red-500/30 text-red-200"
+                      }`}
+                    >
+                      {localModelNotice.ok ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                      ) : (
+                        <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      )}
+                      <span className="flex-1">{localModelNotice.text}</span>
+                      <button
+                        onClick={() => setLocalModelNotice(null)}
+                        className="text-[11px] opacity-75 hover:opacity-100 cursor-pointer"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  )}
+
+                  {hardware.installedLocalModels.length === 0 ? (
+                    <div className="rounded-2xl bg-[#131316] border border-dashed border-white/10 p-5 text-center text-xs text-[#989aa6]">
+                      {hardware.ollamaReachable ? (
+                        <>
+                          No local models installed in Ollama yet. Download one from the recommendations below or run{" "}
+                          <code className="text-white">ollama pull qwen2.5:3b</code>.
+                        </>
+                      ) : (
+                        <>Start Ollama to detect and select models installed on your PC.</>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      {hardware.installedLocalModels.map((modelName) => {
+                        const isActive = activeOllamaModel === modelName;
+                        const tag = parseModelTag(modelName);
+                        const catalogMatch = hardware.recommendations.find(
+                          (rec) =>
+                            modelName === rec.id ||
+                            modelName.startsWith(`${rec.id}:`) ||
+                            modelName.startsWith(`${rec.id}-`)
+                        );
+                        const routedTasks = tasksRoutedToModel(modelName);
+                        const allCoreRouted =
+                          taskRoutes.chat?.provider === "ollama" &&
+                          taskRoutes.chat?.model === modelName &&
+                          taskRoutes.quiz?.provider === "ollama" &&
+                          taskRoutes.quiz?.model === modelName &&
+                          taskRoutes.flashcards?.provider === "ollama" &&
+                          taskRoutes.flashcards?.model === modelName;
+                        const busySelecting = localModelBusy === modelName;
+                        const busyCore = localModelBusy === `${modelName}:Chat + Quizzes + Flashcards`;
+
+                        return (
+                          <div
+                            key={modelName}
+                            className={`rounded-2xl border p-4 flex flex-col justify-between gap-3 transition ${
+                              isActive
+                                ? "bg-emerald-500/8 border-emerald-400/50"
+                                : "bg-[#131316] border-white/8 hover:border-white/15"
+                            }`}
+                          >
+                            <div className="space-y-1.5">
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="min-w-0">
+                                  <div className="text-sm font-semibold text-white truncate font-mono" title={modelName}>
+                                    {modelName}
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                                    {catalogMatch ? (
+                                      <>
+                                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/8 text-[#d6d7e2]">
+                                          {catalogMatch.parameterSize}
+                                        </span>
+                                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/5 text-[#989aa6]">
+                                          ~{catalogMatch.estimatedDownloadGb} GB
+                                        </span>
+                                      </>
+                                    ) : tag ? (
+                                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/8 text-[#d6d7e2]">
+                                        {tag}
+                                      </span>
+                                    ) : null}
+                                    {isActive && (
+                                      <span className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 font-medium">
+                                        <Check className="w-3 h-3" /> Active
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+
+                                <button
+                                  type="button"
+                                  disabled={busySelecting || isActive}
+                                  onClick={() => void selectLocalModel(modelName)}
+                                  className={`shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
+                                    isActive
+                                      ? "bg-emerald-500/20 text-emerald-200 border border-emerald-400/35 cursor-default"
+                                      : "bg-indigo-500 hover:bg-indigo-400 disabled:opacity-50 text-white"
+                                  }`}
+                                >
+                                  {isActive ? (
+                                    <>
+                                      <CheckCircle2 className="w-3.5 h-3.5" /> Active
+                                    </>
+                                  ) : busySelecting ? (
+                                    "Saving…"
+                                  ) : (
+                                    "Use this model"
+                                  )}
+                                </button>
+                              </div>
+
+                              <p className="text-[11px] text-[#989aa6]">
+                                {catalogMatch ? catalogMatch.bestFor : "Installed in Ollama — ready for offline chat, quizzes, flashcards & summaries."}
+                              </p>
+
+                              {routedTasks.length > 0 && (
+                                <div className="flex flex-wrap gap-1 pt-0.5">
+                                  {routedTasks.map((t) => (
+                                    <span
+                                      key={t}
+                                      className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-200 border border-indigo-400/25"
+                                    >
+                                      {TASK_ROUTES.find((tr) => tr.key === t)?.label ?? t}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-white/6">
+                              <button
+                                type="button"
+                                disabled={busyCore || allCoreRouted}
+                                onClick={() =>
+                                  void routeLocalModelTasks(
+                                    modelName,
+                                    ["chat", "quiz", "flashcards"],
+                                    "Chat + Quizzes + Flashcards"
+                                  )
+                                }
+                                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium transition cursor-pointer ${
+                                  allCoreRouted
+                                    ? "bg-emerald-500/15 text-emerald-300 border border-emerald-400/25 cursor-default"
+                                    : "bg-[#1b1c20] hover:bg-[#252730] border border-white/10 text-[#d6d7e2]"
+                                }`}
+                              >
+                                {allCoreRouted ? (
+                                  <>
+                                    <Check className="w-3 h-3" /> Chat + Quizzes + Flashcards
+                                  </>
+                                ) : (
+                                  <>
+                                    <Sparkles className="w-3 h-3 text-indigo-300" />
+                                    {busyCore ? "Routing…" : "Route Chat + Quizzes + Flashcards"}
+                                  </>
+                                )}
+                              </button>
+
+                              <select
+                                aria-label={`Route a specific task to ${modelName}`}
+                                defaultValue=""
+                                onChange={(e) => {
+                                  const taskKey = e.target.value as TaskRouteKey;
+                                  e.target.value = "";
+                                  if (!taskKey) return;
+                                  const label = TASK_ROUTES.find((tr) => tr.key === taskKey)?.label ?? taskKey;
+                                  void routeLocalModelTasks(modelName, [taskKey], label);
+                                }}
+                                className="rounded-lg bg-[#1b1c20] border border-white/10 px-2 py-1 text-[11px] text-[#c7c9d6] focus:outline-none focus:border-indigo-400 cursor-pointer"
+                              >
+                                <option value="">Route task…</option>
+                                {TASK_ROUTES.map(({ key, label }) => (
+                                  <option key={key} value={key}>
+                                    {label}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {hardware && (
+                <div className="space-y-2.5">
                   <h3 className="text-sm font-semibold text-white">Recommended Local Models</h3>
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                     {hardware.recommendations.map((m) => {
-                      const installed = hardware.installedLocalModels.some((im) => im.startsWith(m.id));
+                      const matchedInstalled = findInstalledMatch(m.id);
+                      const installed = Boolean(matchedInstalled);
+                      const isActive = Boolean(matchedInstalled && activeOllamaModel === matchedInstalled);
                       const prog = pullProgress[m.id];
                       return (
-                        <div key={m.id} className="rounded-2xl bg-[#131316] border border-white/8 p-4 flex flex-col justify-between gap-3">
+                        <div
+                          key={m.id}
+                          className={`rounded-2xl border p-4 flex flex-col justify-between gap-3 ${
+                            isActive
+                              ? "bg-emerald-500/8 border-emerald-400/50"
+                              : "bg-[#131316] border-white/8"
+                          }`}
+                        >
                           <div>
                             <div className="flex items-center justify-between gap-2">
                               <span className="text-sm font-semibold text-white">{m.name}</span>
-                              <span
-                                className={`text-[11px] px-2 py-0.5 rounded-full ${
-                                  m.fitsHardware
-                                    ? "bg-emerald-500/15 text-emerald-300"
-                                    : "bg-red-500/15 text-red-300"
-                                }`}
-                              >
-                                {m.fitsHardware ? "Fits GPU/RAM" : "Needs more VRAM"}
-                              </span>
+                              <div className="flex items-center gap-1.5">
+                                {installed && (
+                                  <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 font-medium">
+                                    {isActive ? "Active" : "Installed"}
+                                  </span>
+                                )}
+                                <span
+                                  className={`text-[11px] px-2 py-0.5 rounded-full ${
+                                    m.fitsHardware
+                                      ? "bg-emerald-500/15 text-emerald-300"
+                                      : "bg-red-500/15 text-red-300"
+                                  }`}
+                                >
+                                  {m.fitsHardware ? "Fits GPU/RAM" : "Needs more VRAM"}
+                                </span>
+                              </div>
                             </div>
                             <p className="text-xs text-[#989aa6] mt-1">{m.bestFor}</p>
                             <div className="text-[11px] text-[#7c7f8f] mt-2">
@@ -515,14 +825,30 @@ export function SettingsModal({ initialTab = "providers", onClose }: Props) {
 
                           <div className="flex items-center justify-between gap-2">
                             <span className="text-[11px] text-indigo-300 truncate">{prog ?? ""}</span>
-                            <button
-                              disabled={!hardware.ollamaReachable || installed}
-                              onClick={() => void pullLocalModel(m.id)}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-500 hover:bg-indigo-400 disabled:opacity-45 text-xs font-medium text-white shrink-0 cursor-pointer"
-                            >
-                              <Download className="w-3.5 h-3.5" />
-                              {installed ? "Installed" : "Download"}
-                            </button>
+                            {installed && matchedInstalled ? (
+                              <button
+                                type="button"
+                                disabled={isActive || localModelBusy === matchedInstalled}
+                                onClick={() => void selectLocalModel(matchedInstalled)}
+                                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium shrink-0 transition cursor-pointer ${
+                                  isActive
+                                    ? "bg-emerald-500/20 text-emerald-200 border border-emerald-400/35 cursor-default"
+                                    : "bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white"
+                                }`}
+                              >
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                {isActive ? "Active" : localModelBusy === matchedInstalled ? "Saving…" : "Select"}
+                              </button>
+                            ) : (
+                              <button
+                                disabled={!hardware.ollamaReachable}
+                                onClick={() => void pullLocalModel(m.id)}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-500 hover:bg-indigo-400 disabled:opacity-45 text-xs font-medium text-white shrink-0 cursor-pointer"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                                Download
+                              </button>
+                            )}
                           </div>
                         </div>
                       );

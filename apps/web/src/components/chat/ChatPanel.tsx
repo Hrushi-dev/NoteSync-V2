@@ -9,6 +9,7 @@ import {
   Loader2,
   AlertCircle,
   BookOpen,
+  Square,
 } from "lucide-react";
 import { api, type NotebookItem } from "../../lib/api";
 
@@ -292,6 +293,9 @@ export function ChatPanel({
   const [loadingHistory, setLoadingHistory] = useState(true);
   const [input, setInput] = useState("");
   const [streaming, setStreaming] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [streamStage, setStreamStage] = useState<string | null>(null);
+  const [streamEtaSec, setStreamEtaSec] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [savedIds, setSavedIds] = useState<Record<string, boolean>>({});
   const [savingId, setSavingId] = useState<string | null>(null);
@@ -306,7 +310,41 @@ export function ChatPanel({
 
   const bottomRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const streamStartedAtRef = useRef<number | null>(null);
   const lastConsumedPending = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!streaming) return;
+    const tick = () => {
+      if (streamStartedAtRef.current !== null) {
+        setElapsedSec(Math.max(0, Math.floor((Date.now() - streamStartedAtRef.current) / 1000)));
+      }
+    };
+    tick();
+    const timer = setInterval(tick, 1000);
+    return () => clearInterval(timer);
+  }, [streaming]);
+
+  const defaultEta = useMemo(() => {
+    if (selectedCount <= 2) return { label: "~8–20s", targetSec: 18 };
+    if (selectedCount <= 6) return { label: "~10–25s", targetSec: 22 };
+    return { label: "~15–35s", targetSec: 30 };
+  }, [selectedCount]);
+
+  const etaLabel = streamEtaSec !== null ? `~${streamEtaSec}s` : defaultEta.label;
+  const etaTargetSec = streamEtaSec !== null ? Math.max(5, streamEtaSec) : defaultEta.targetSec;
+  const stageLabel =
+    streamStage === "searching"
+      ? "Searching sources…"
+      : streamStage === "generating"
+        ? "Generating grounded answer…"
+        : streamStage
+          ? `${streamStage.charAt(0).toUpperCase()}${streamStage.slice(1)}…`
+          : "Searching sources & generating grounded answer…";
+
+  const cancelStream = () => {
+    abortRef.current?.abort();
+  };
 
   useEffect(() => {
     setConfig({
@@ -370,6 +408,10 @@ export function ChatPanel({
       { id: assistantMsgId, role: "assistant", content: "", citations: [], followUps: [] },
     ]);
     setStreaming(true);
+    streamStartedAtRef.current = Date.now();
+    setElapsedSec(0);
+    setStreamStage(null);
+    setStreamEtaSec(null);
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -411,7 +453,17 @@ export function ChatPanel({
           payload = rawData;
         }
 
-        if (eventName === "token") {
+        if (eventName === "status") {
+          if (typeof payload === "object" && payload !== null) {
+            const obj = payload as { stage?: unknown; etaSeconds?: unknown };
+            if (typeof obj.stage === "string" && obj.stage.trim()) {
+              setStreamStage(obj.stage.trim());
+            }
+            if (typeof obj.etaSeconds === "number" && Number.isFinite(obj.etaSeconds) && obj.etaSeconds > 0) {
+              setStreamEtaSec(Math.round(obj.etaSeconds));
+            }
+          }
+        } else if (eventName === "token") {
           const delta =
             typeof payload === "string"
               ? payload
@@ -494,10 +546,13 @@ export function ChatPanel({
     } catch (err) {
       if ((err as Error).name !== "AbortError") {
         setError((err as Error).message);
-        setMessages((prev) => prev.filter((m) => !(m.id === assistantMsgId && !m.content)));
       }
+      setMessages((prev) => prev.filter((m) => !(m.id === assistantMsgId && !m.content)));
     } finally {
       setStreaming(false);
+      streamStartedAtRef.current = null;
+      setStreamStage(null);
+      setStreamEtaSec(null);
       abortRef.current = null;
     }
   };
@@ -730,15 +785,62 @@ export function ChatPanel({
                   ) : (
                     <div className="w-full rounded-2xl bg-[#16171c] border border-white/8 px-4 py-3.5 space-y-3">
                       {m.content ? (
-                        <MarkdownMessage
-                          content={m.content}
-                          citations={m.citations ?? []}
-                          onOpenCitation={onOpenCitation}
-                        />
+                        <>
+                          <MarkdownMessage
+                            content={m.content}
+                            citations={m.citations ?? []}
+                            onOpenCitation={onOpenCitation}
+                          />
+                          {streaming && isLastAssistant && (
+                            <div className="pt-2 border-t border-white/6 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#989aa6]">
+                              <span className="inline-flex items-center gap-1.5 tabular-nums">
+                                <Loader2 className="w-3 h-3 animate-spin text-indigo-400" />
+                                Streaming · {etaLabel} ({elapsedSec}s elapsed)
+                              </span>
+                              <button
+                                type="button"
+                                onClick={cancelStream}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/5 hover:bg-red-500/20 border border-white/10 hover:border-red-400/35 text-[#c7c9d6] hover:text-red-200 transition cursor-pointer"
+                              >
+                                <Square className="w-2.5 h-2.5 fill-current" />
+                                Cancel
+                              </button>
+                            </div>
+                          )}
+                        </>
                       ) : (
-                        <div className="flex items-center gap-2 text-xs text-[#989aa6]">
-                          <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400" />
-                          Searching sources & generating grounded answer…
+                        <div className="space-y-2.5 py-0.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <div className="flex items-center gap-2 text-[#d6d7e2] min-w-0">
+                              <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400 shrink-0" />
+                              <span className="truncate">{stageLabel}</span>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="px-2 py-0.5 rounded-full bg-indigo-500/15 border border-indigo-400/25 text-[11px] text-indigo-200 tabular-nums">
+                                {etaLabel} · {elapsedSec}s elapsed
+                              </span>
+                              <button
+                                type="button"
+                                onClick={cancelStream}
+                                aria-label="Cancel answer generation"
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-white/5 hover:bg-red-500/20 border border-white/10 hover:border-red-400/35 text-[11px] text-[#c7c9d6] hover:text-red-200 transition cursor-pointer"
+                              >
+                                <Square className="w-2.5 h-2.5 fill-current" />
+                                Cancel
+                              </button>
+                            </div>
+                          </div>
+                          <div className="h-1 w-full rounded-full bg-white/8 overflow-hidden">
+                            <div
+                              className="h-full rounded-full bg-gradient-to-r from-indigo-500 to-violet-400 transition-all duration-700 ease-out"
+                              style={{
+                                width: `${Math.min(95, Math.max(8, Math.round((elapsedSec / etaTargetSec) * 100)))}%`,
+                              }}
+                            />
+                          </div>
+                          <p className="text-[11px] text-[#8d90a0]">
+                            You can switch tabs or come back — we&apos;ll keep working.
+                          </p>
                         </div>
                       )}
 
